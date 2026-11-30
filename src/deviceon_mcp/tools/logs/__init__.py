@@ -9,7 +9,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from ...deps import Deps
-from . import eventlog, shutdown
+from . import eventlog, events, shutdown
 
 Did = Annotated[int, Field(description="Device id (did) from list_devices")]
 
@@ -36,6 +36,28 @@ def register(mcp: FastMCP, deps: Deps) -> None:
         shortened message per event. Read-only.
         """
         return await eventlog.fetch_device_log(deps, did, log_name, since_minutes, level, contains, max_events, source)
+
+    @mcp.tool(annotations=ToolAnnotations(title="List device events", readOnlyHint=True, openWorldHint=False))
+    async def list_device_events(
+        did: Did,
+        since_minutes: Annotated[int, Field(description="How far back to look, in minutes (1-10080)")] = 60,
+        level: Annotated[Literal["error", "warning", "information", "any"],
+                         Field(description="Minimum severity: 'warning' returns error+warning")] = "any",
+        category: Annotated[Literal[events.CATEGORIES + ("any",)],  # type: ignore[valid-type]
+                            Field(description="'threshold' = alert rules firing / clearing; 'device' = connect, "
+                                              "disconnect, agent events; 'power', 'remote_control', 'protection', "
+                                              "'recovery', 'ota', ... or 'any'")] = "any",
+        contains: Annotated[str | None, Field(description="Only events whose message contains this text (case-insensitive)")] = None,
+        max_events: Annotated[int, Field(description="Max events to return, newest first (1-100)")] = 50,
+    ) -> dict:
+        """List DeviceOn's event history for one device: threshold alerts, connect/disconnect, power, remote actions.
+
+        These are the Portal's Event page entries, not the Windows event log (use fetch_device_log
+        for that). Use it to check whether an alert rule fired (category='threshold'; details show
+        sensor, value and the threshold), when a device went offline, or what was done to it. Returns
+        time, severity, category, subtype, message and parsed details, newest first. Read-only.
+        """
+        return await events.list_device_events(deps, did, since_minutes, level, category, contains, max_events)
 
     @mcp.tool(annotations=ToolAnnotations(title="Analyze last shutdown", readOnlyHint=True, openWorldHint=False))
     async def analyze_last_shutdown(

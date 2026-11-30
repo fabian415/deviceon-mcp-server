@@ -274,6 +274,57 @@ class DeviceOnClient:
         data = await self._request("GET", f"/v1/recovery/devices/remote/backup/{agent_id}")
         return bool((data or {}).get("result"))
 
+    # ---- rule engine (threshold alerts, RuleEngineMgmt) -----------------
+
+    async def list_rule_engines(self, agent_id: str) -> list[dict]:
+        """GET /v1/rule-engines?agentId= -> rules in effect on that device (needs GetThreshold).
+
+        Each item: {"ruleId", "plugin", "sensorId": "<plugin>/<path>", "rule": {...}, "createTs", "updateTs"}.
+        """
+        data = await self._request("GET", "/v1/rule-engines", params={"agentId": agent_id})
+        return [r for r in (data or {}).get("rules") or [] if isinstance(r, dict)]
+
+    async def add_rule_engine(self, agent_id: str, plugin: str, sensor_id: str, rule: dict) -> dict:
+        """POST /v1/rule-engines (needs AddThreshold) -> {"result": true}.
+
+        Device-scoped: the newest rule per sensor wins on that device, so this also replaces the
+        device's previous rule for the same sensor. Identical rule content is shared, not duplicated.
+        """
+        body = {"agentId": agent_id, "plugin": plugin, "sensorId": sensor_id, "rule": rule}
+        return await self._request("POST", "/v1/rule-engines", json=body) or {}
+
+    async def delete_rule_engine(self, rule_id: int, agent_id: str) -> dict:
+        """DELETE /v1/rule-engines/{id}?agentId= (needs DeleteThreshold): removes the rule from that device only.
+
+        Without agentId the rule would be deleted from every device; this client never does that.
+        """
+        return await self._request("DELETE", f"/v1/rule-engines/{rule_id}", params={"agentId": agent_id}) or {}
+
+    # ---- DeviceOn events ------------------------------------------------
+
+    async def list_events(
+        self, agent_id: str, begin: datetime, end: datetime, amount: int,
+        severity: str | None = None, category: str | None = None, contains: str | None = None,
+    ) -> dict:
+        """GET /v1/events/devices -> {"total", "events": [{unix_ts, severity, category, subtype, message, extMsg, ...}]}.
+
+        EventMgmt.getDeviceEvents: beginTs AND endTs are required (UTC 'yyyy-MM-dd HH:mm:ss.SSS'),
+        severity is an exact match (ERROR / WARNING / INFORMATION), category takes CategoryType
+        labels ('THRESHOLD|POWER'), like_condition is a case-insensitive regex on like_field.
+        """
+        params: dict[str, Any] = {
+            "agentId": agent_id, "amount": amount, "orderBy": "ts", "orderType": "DESC",
+            "beginTs": format_ts(begin), "endTs": format_ts(end),
+        }
+        if severity:
+            params["severity"] = severity
+        if category:
+            params["category"] = category
+        if contains:
+            params["like_field"] = "message"
+            params["like_condition"] = contains
+        return await self._request("GET", "/v1/events/devices", params=params) or {}
+
     # ---- device log (Syslog plugin) -------------------------------------
 
     async def devlog_event_types(self, agent_id: str) -> list[str]:

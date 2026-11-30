@@ -10,7 +10,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from ...deps import Deps
-from . import autostart, metrics, processes, windows
+from . import autostart, metrics, network, processes, windows
 
 Did = Annotated[int, Field(description="Device id (did) from list_devices")]
 
@@ -36,9 +36,16 @@ def register(mcp: FastMCP, deps: Deps) -> None:
 
     @mcp.tool(annotations=ToolAnnotations(title="Get current metrics", readOnlyHint=True, openWorldHint=False))
     async def get_current_metrics(did: Did) -> dict:
-        """Get a device's latest CPU usage, memory and temperatures (if a temperature sensor exists).
+        """Get a device's latest CPU usage, memory, disk space, network usage and temperatures (if a temperature sensor exists).
 
-        A single point-in-time reading; use analyze_metric_periodicity for trends.
+        disks.volumes: total_mb / free_mb / used_pct per volume (e.g. C:, /dev/nvme0n1p1) and its
+        free_sensor, which request_set_alert_rule accepts for a low-disk-space alert and
+        analyze_metric_periodicity accepts for the free-space history. disks.drives: health_pct
+        (remaining life) and temp_c per physical drive (HDDMonitor plugin).
+        network.adapters: connected adapters with link_mbps, usage_pct (% of link speed, ~60 s old
+        at most), usage_mbps and usage_sensor for history (NetMonitor plugin); for send/receive
+        rates use measure_network_throughput. A single point-in-time reading; use
+        analyze_metric_periodicity for trends.
         """
         return await metrics.get_current_metrics(deps, did)
 
@@ -66,6 +73,25 @@ def register(mcp: FastMCP, deps: Deps) -> None:
         return await processes.capture_top_processes(
             deps, did, duration_sec, samples, top_n, metric=metric, progress=progress
         )
+
+    @mcp.tool(annotations=ToolAnnotations(title="Measure network throughput", readOnlyHint=True, openWorldHint=False))
+    async def measure_network_throughput(
+        did: Did,
+        ctx: Context,
+        duration_sec: Annotated[int, Field(description="How long to measure (10-120). The agent refreshes values about every 6 s.")] = 20,
+    ) -> dict:
+        """Measure a device's current network send/receive speed per adapter, in Mbps.
+
+        Use when the user asks how fast the device's network is right now, whether a link is
+        saturated, or if the network is why the device is slow. Asks the agent for live NetMonitor
+        uploads for duration_sec and returns, per connected adapter, link_mbps, send_mbps and
+        recv_mbps (avg / peak) and peak_usage_pct (% of link speed). This is current traffic, not a
+        speed test; it generates no traffic itself. Blocks for duration_sec. Read-only.
+        """
+        async def progress(done: float, total: float, msg: str) -> None:
+            await ctx.report_progress(done, total, msg)
+
+        return await network.measure_network_throughput(deps, did, duration_sec, progress=progress)
 
     @mcp.tool(annotations=ToolAnnotations(title="Find unresponsive windows", readOnlyHint=True, openWorldHint=False))
     async def find_unresponsive_windows(did: Did) -> dict:

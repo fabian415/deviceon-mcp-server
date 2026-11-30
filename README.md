@@ -1,6 +1,6 @@
 # DeviceOn MCP Server（PoC）
 
-讓 AI Agent 透過 MCP 呼叫 DeviceOn Portal REST API：偵測裝置的週期性 CPU 異常、找出造成異常的 process，並在使用者同意後結束它。
+讓 AI Agent 透過 MCP 呼叫 DeviceOn Portal REST API：偵測裝置的週期性 CPU 異常、找出造成異常的 process，並在使用者同意後結束它；也能設定門檻告警（例如記憶體超過 85%）。
 
 ```
 AI Agent (OpenClaw)  ──MCP──▶  DeviceOn MCP Server  ──REST /rmm/v1──▶  DeviceOn Portal  ──MQ──▶  Edge Agent
@@ -14,7 +14,8 @@ AI Agent (OpenClaw)  ──MCP──▶  DeviceOn MCP Server  ──REST /rmm/v1
 |---|---|---|---|
 | common | `list_devices`（`offline_only` 找已關機的裝置，附 `wakeOnLan` 模式與 `lastConnectedAt` 最後上線時間；`recent_first` 依最後上線時間新到舊排序） | 讀 | `GET /v1/devicegroups/devices` |
 | diagnose | `analyze_metric_periodicity` | 讀 | `GET /v1/devices/{did}`、`GET /v1/data/devices/{did}/histdata` |
-| diagnose | `get_current_metrics` | 讀 | `GET /v1/data/devices/{did}/latestdata?source=autoreport` |
+| diagnose | `get_current_metrics`（CPU、記憶體、溫度、各磁碟區空間與磁碟健康度、各網卡使用率） | 讀 | `GET /v1/data/devices/{did}/latestdata?source=autoreport`（`ProcessMonitor`、`HDDMonitor`、`NetMonitor`）+ `NetMonitor` 的即時資料（網卡名稱、速率） |
+| diagnose | `measure_network_throughput` | 讀 | `PUT /v1/devicectrl/intermittent_report`（`NetMonitor`）+ `latestdata`（取樣 10–120 秒） |
 | diagnose | `capture_top_processes`（`metric`: `cpu` / `memory`） | 讀 | `PUT /v1/devicectrl/intermittent_report` + `GET /v1/data/devices/{did}/latestdata`（取樣多次） |
 | diagnose | `find_unresponsive_windows` | 讀 | 遠端執行固定的唯讀檢查（使用者 session，見[遠端執行](#遠端執行是怎麼做的)） |
 | diagnose | `find_process_autostart` | 讀 | 遠端終端機執行固定的唯讀查詢：排程工作、服務、Run 機碼、啟動資料夾、執行中的 instance 與父 process |
@@ -31,14 +32,18 @@ AI Agent (OpenClaw)  ──MCP──▶  DeviceOn MCP Server  ──REST /rmm/v1
 | control | `request_protection_action` | 讀（只發 token） | `GET /v1/protection/devices/{did}` → 確認後 `PUT /v1/protection/device` |
 | control | `request_recovery_action` | 讀（只發 token） | `GET /v1/recovery/devices/{did}` → 確認後 `PUT /v1/recovery/device` |
 | logs | `fetch_device_log` | 讀 | 預設：遠端終端機執行固定的 `Get-WinEvent` 查詢；`source=devlog`：`/v1/devlog/requests` |
+| logs | `list_device_events`（DeviceOn 的事件記錄：告警觸發／解除、上下線、電源、遠端操作；可依等級、分類、文字篩選） | 讀 | `GET /v1/events/devices` |
 | logs | `analyze_last_shutdown` | 讀 | 終端機執行固定的唯讀查詢（關機相關 System 事件、Application 警告／錯誤、目前記憶體前幾名）+ `histdata`（離線前的記憶體／CPU） |
+| rules | `list_alert_rules` | 讀 | `GET /v1/rule-engines?agentId=` |
+| rules | `request_set_alert_rule`（`sensor`: `cpu` / `memory` / `temperature` / `<plugin>:<sensorId>`；`above`／`below`） | 讀（只發 token） | `latestdata?sensorId=`（目前值）+ 讀現有規則 → 確認後 `POST /v1/rule-engines` |
+| rules | `request_delete_alert_rule` | 讀（只發 token） | 確認後 `DELETE /v1/rule-engines/{id}?agentId=`（只移除這台） |
 | remote | `request_run_command` | 讀（只發 token） | 確認後經遠端終端機（SYSTEM）或 Launch Remote Process（使用者） |
 | （自動） | `confirm_action` | **寫（破壞性）** | 執行任何 `request_*` 準備好的動作（包括 kill） |
 
 - `diagnose` 是**純唯讀**；所有會改變裝置的動作（包括 kill）都在 `control`／`remote`，一律經過 `confirm_action`。只開 `common,diagnose` 的部署不能 kill。
 - `confirm_action` 只在開啟了 `control` 或 `remote` 這類會改變裝置狀態的 toolset 時才會出現。
 - **延後載入**：Claude Code 和 OpenClaw 預設只先給模型 tool 名稱，用到時才載入完整定義，所以 tool 變多也不會每輪吃掉大量 token。`list_devices`、`get_device_capabilities`、`confirm_action` 是幾乎每個任務都會用到的入口，標了 `_meta["anthropic/alwaysLoad"]`，在 Claude Code 會預先載入、省一次搜尋。toolset 的用途是**讓管理者決定這個環境能做什麼**，不是為了省 token。新增 tool 時，名稱維持 `request_`／`get_`／`list_` 等固定開頭，說明第一句用英文寫清楚用途關鍵字（OpenClaw 的搜尋是英文關鍵字比對）。
-- **刻意不做群組操作**（`/power/group`、`/protection/group` 等）：一次確認不應該影響一整群機器。
+- **刻意不做群組操作**（`/power/group`、`/protection/group`、告警規則的 `PUT`／`PATCH /rule-engines` 等）：一次確認不應該影響一整群機器。
 - **KVM 只能用瀏覽器開**：`request_kvm_session` 回傳的 port 80 是給 Portal 瀏覽器版 noVNC 用的 web port，不是原生 VNC（RFB）port，**UltraVNC 等原生 VNC viewer 不支援**。使用者要到 DeviceOn Portal 該裝置的 KVM 頁面開啟。
 - **KVM 檔案傳輸沒有實作**：DeviceOn 用瀏覽器端的 WebRTC 傳檔，MCP server 無法扮演瀏覽器。需要時可用 `request_run_command` 讓裝置自己下載。
 
@@ -55,6 +60,38 @@ AI Agent (OpenClaw)  ──MCP──▶  DeviceOn MCP Server  ──REST /rmm/v1
 - **不使用 `GET /v1/processes/devices/{did}`**：它只讀定期回報那張表（通常沒有 process 清單），而且在 Portal 端會依裝置回報 interval 快取。
 - `plugin_live_data` 會一直保留**最後一次** intermittent 的資料，可能是好幾小時前有人開網頁時留下的。工具只採用伺服器時間戳**比觸發前更新**、而且**含有 process 清單**的快照，其餘一律略過。kill 前的確認和 kill 後的驗證也遵守同樣的規則，拿不到新資料時寧可不 kill（`aborted_no_fresh_data`）。
 
+### 磁碟空間是怎麼拿到的
+
+已在實機驗證（2026-11-25，Windows 10／11 與 Ubuntu 22.04 agent）。來源是 `HDDMonitor` plugin 的定期回報（`latestdata?source=autoreport`），每 60 秒左右更新一次，也有歷史資料。
+
+| 資料 | sensorId | 單位 |
+|---|---|---|
+| 每個磁碟區的總空間／剩餘空間 | `/DiskInfo/Disk C:/Total Disk Space`、`/DiskInfo/Disk C:/Free Disk Space` | MB |
+| 每顆實體磁碟的健康度（剩餘壽命）、溫度 | `/hddInfoList/Disk0/health`、`/hddInfoList/Disk0/hddTemp` | %、°C（0 代表磁碟沒有回報） |
+
+- `get_current_metrics` 回傳 `disks.volumes`（`total_mb`、`free_mb`、`used_pct`、`free_sensor`）和 `disks.drives`（`health_pct`、`temp_c`）。磁碟區使用率 ≥ 90%，或剩餘空間不到 5 GB（磁碟區 ≥ 20 GB 時），或健康度 ≤ 30% 時，會在 `notes` 提醒，並附上設定告警的寫法。
+- 剩餘空間的歷史可以用 `analyze_metric_periodicity(sensor='<free_sensor>')` 讀取；不過磁碟空間通常只會一直減少，不是週期性的變化。
+- 裝置離線時，裝置資訊裡沒有 plugin 清單，但仍然會讀取最後一次回報的值。
+- **磁碟讀寫 IO 不在這裡**：`HDDMonitor` 的即時資料（不帶 `source`）有 `readSpeed`／`writeSpeed`／`activeTime`，但在測試的 SQFlash 磁碟上一直是 0，而且不在定期回報裡。要看 IO 需要另外做工具，透過遠端終端機取樣。
+
+### 網路使用量是怎麼拿到的
+
+已在實機驗證（2026-11-25，DESKTOP-MT3CC6E、wun-NB141205、nvorinnxafer750a1）。來源是 `NetMonitor` plugin，和 process 清單一樣分成兩層：
+
+| 資料 | 內容 | 更新 |
+|---|---|---|
+| 定期回報（`source=autoreport`） | **只有** `netUsage`：每張網卡的使用率，佔連線速率的 % | 約 60 秒一次，有歷史資料 |
+| 完整資料（`plugin_live_data`） | `adapterName`、`adapterDescription`、`netStatus`、`Link SpeedMbps`、`sendThroughput`／`recvThroughput`（佔連線速率的 %，兩者相加等於 `netUsage`）、`send/recvDataInterval`（bytes/s） | 只有觸發 intermittent report 才會更新，平常可能是幾小時前的資料 |
+
+- `get_current_metrics` 的 `network.adapters`：使用率取自定期回報（最新），網卡名稱和連線速率取自完整資料（附 `adapter_info_age_sec`）。每張網卡附 `usage_sensor`，可以直接給 `analyze_metric_periodicity` 看歷史；使用率 ≥ 80% 時 `notes` 會提醒。
+- `measure_network_throughput`：觸發 `NetMonitor` 的 intermittent report（每 2 秒上傳一次），取樣 `duration_sec` 秒，回傳每張網卡上傳／下載的平均與尖峰 Mbps，以及 `peak_usage_pct`。量的是**目前的流量**，不是網速測試，工具本身不會產生流量。
+- **Mbps 用「使用率 % × 連線速率」計算**：Windows 的 `recvDataInterval` 一直是 0，即使下載使用率大於 0（實測 13%），所以不能用。連線速率未知時才改用 bytes 計數（`rate_basis: byte_counters`）。
+- `Link SpeedMbps = 4294` 是 2³² bps 溢位，出現在 Hyper-V 等虛擬網卡上，當成速率未知。
+- 只列出已連線的網卡。閒置（< 0.001%）的虛擬網卡（`br-*`、`docker*`、`veth*`、`vEthernet`、說明含 Virtual／Hyper-V／Wi-Fi Direct 的）會隱藏，隱藏的數量放在 `hidden_adapters`。Ubuntu 那台有 19 張網卡，只會顯示 `enP9p3s0`。
+- Ubuntu 的定期回報裡網卡會重複出現，依名稱去除重複。網卡的 group 名稱是跳脫過的（`Index2@2DEthernet 2`），sensorId 要照原樣用；中文名稱（`乙太網路`）會正常傳回。
+- agent 端的數值約 6 秒（Linux 更久）才更新一次，20 秒的量測大約只有 2–4 筆不同的數值，結果會附 `distinct_readings`。
+- 沒有延遲、掉包，也沒有各 process 的網路用量；DeviceOn 沒有回報這些資料。
+
 ### 安全設計
 
 - **兩段式 kill**：`confirm_action` 只接受 `request_kill_process` 發出的 token，不接受 pid。Agent 無法跳過「詢問使用者」這一步。token 只能用一次，預設 5 分鐘後失效，只存在記憶體中。
@@ -63,13 +100,34 @@ AI Agent (OpenClaw)  ──MCP──▶  DeviceOn MCP Server  ──REST /rmm/v1
 - **稽核記錄**：每次 kill 的申請、執行、中止都會寫進 `deviceon_mcp.audit` logger（輸出到 stderr）。DeviceOn 端也會留下 `SetKillPrc` 操作事件。
 - **所有會改變裝置的動作都是兩段式**：`request_*` 只做檢查，回傳摘要、警示和 token（工具標成 readOnly），`confirm_action` 才真的執行。檢查內容依工具而定：開關機比對裝置支援的動作和在線狀態；寫入資料拒絕唯讀或不存在的感測器並列出「目前值 → 新值」；保護／還原檢查軟體是否已安裝、啟用，遠端還原前確認遠端備份存在。
 - **LLM 自己寫的腳本（`remote` toolset）**：要同時設定 `DEVICEON_TOOLSETS` 含 `remote` **和** `DEVICEON_ALLOW_REMOTE_COMMAND=true` 才會開啟。摘要會附上完整腳本；拒絕 `-EncodedCommand`（看不出內容）；對刪除、格式化、關機、停服務、kill、改登錄檔、改帳號、下載、動態執行、改安全設定、提到受保護的 process 等寫法加上警示。腳本上限 2500 字元。
-- **YOLO 模式（`DEVICEON_AUTO_CONFIRM`，預設關閉）**：列出的動作（逗號分隔，或 `all`）在 `request_*` 就直接執行並回傳結果（`auto_confirmed: true`），不發 token、不用 `confirm_action`，適合反覆調整腳本的開發／測試情境。動作名稱：`run_command`、`kill_process`、`power`、`set_data`、`kvm`、`protection`、`recovery`、`wol_config`、`disable_autostart`。
+- **YOLO 模式（`DEVICEON_AUTO_CONFIRM`，預設關閉）**：列出的動作（逗號分隔，或 `all`）在 `request_*` 就直接執行並回傳結果（`auto_confirmed: true`），不發 token、不用 `confirm_action`，適合反覆調整腳本的開發／測試情境。動作名稱：`run_command`、`kill_process`、`power`、`set_data`、`kvm`、`protection`、`recovery`、`wol_config`、`disable_autostart`、`set_alert_rule`、`delete_alert_rule`。
   - 仍然有效的檢查：保護清單、PID 重用、拒絕 `-EncodedCommand`、腳本長度、在線狀態等 request 階段的檢查都照做；稽核記錄會多一行 `action auto-confirmed (YOLO)`。
   - **命中風險樣式的腳本仍然要確認**：`run_command` 在 YOLO 下只自動執行沒有風險警示的腳本（例如查詢類）；有刪除、停服務、kill 等警示的會照常回傳 token 和 `auto_confirm_skipped`。
   - 寫錯名稱或該動作所屬的 toolset 沒開，server 會拒絕啟動。開啟後對應的 `request_*` 工具會改標成 destructive，server instructions 也會告訴 Agent 不用先詢問。
   - 在 Claude Code，`request_*` 已在 `allow`，所以 YOLO 的動作完全不會跳出視窗；`confirm_action` 保留在 `ask`，只有被判定為風險的請求才會用到。建議只在個人環境用 `"DEVICEON_AUTO_CONFIRM": "run_command"`，不要寫進共用的 `.mcp.json`，也不要和 HTTP 模式一起用。
 - **防 prompt injection**：process 名稱、視窗標題、log、截圖、指令輸出都來自裝置，回傳時都標註為不可信資料；server 的 instructions 也要求 Agent 不要照著裝置資料裡的文字行動。
-- **權限**：使用 DeviceOn 帳號呼叫 API，沿用 DeviceOn 原本的角色和裝置群組權限。建議建立專用的服務帳號，只授予 `GetData`、`GetSensor`（`intermittent_report` 需要）、`GetProcess`、`EditProcess` 權限，以及目標裝置群組。要用 `request_configure_wol` 時另外需要 `EditDevice`。
+- **權限**：使用 DeviceOn 帳號呼叫 API，沿用 DeviceOn 原本的角色和裝置群組權限。建議建立專用的服務帳號，只授予 `GetData`、`GetSensor`（`intermittent_report` 需要）、`GetProcess`、`EditProcess` 權限，以及目標裝置群組。要用 `request_configure_wol` 時另外需要 `EditDevice`；`rules` toolset 需要 `GetThreshold`、`AddThreshold`、`DeleteThreshold`；`list_device_events` 需要 `GetEvent`。
+
+### 告警規則（Rule Engine）是怎麼運作的
+
+已讀過後端原始碼（`RuleEngineMgmt`、`RuleEngineBean`）與 Portal 規則編輯頁的前端，並在測試伺服器上讀過現有規則（2026-11-25）。
+
+- 一條規則只看**一個感測器**，由 agent 的 `RuleEngine` plugin 評估；觸發後變成 DeviceOn 事件，再依 Portal 的通知設定（e-mail 等）送出。裝置沒有 `RuleEngine` plugin 時工具會拒絕。
+- 規則 JSON 和 Portal 編輯頁產生的完全相同：`type` 1＝高於 `max`、2＝低於 `min`、3＝兩者其一（沒用到的那一邊是 `""`）；`lastingTimeS`＝持續多久才告警（10–3600 秒）；`intervalTimeS`＝重複通知的間隔（60–3600 秒）；`enable` 是字串 `"true"`／`"false"`。
+- **只用 `POST`（以裝置為範圍）**：同一台裝置同一個感測器只保留最新的一條，所以「修改」就是再 POST 一條新的，會取代舊的。**不用 `PUT`**：它改的是共用的規則，所有套用這條規則的裝置都會一起變。`DELETE` 一律帶 `agentId`，只移除這台。
+- **後端已知行為**：POST 之後的清理 SQL（`sqlPurifyRuleEngineDevice`）沒有限定 agent，被取代的舊規則會從**所有**裝置上移除，不只這台。如果舊規則曾用 Portal 的「套用到裝置／群組」分享給其他裝置，那些裝置也會失去它。`request_set_alert_rule` 在取代既有規則時會加上這個警示。
+- 停用告警：`request_set_alert_rule(enabled=false)`，規則保留但不觸發。在 Portal 設定的自動動作（`action`，例如觸發時寫某個感測器）會沿用，不會被這個工具清掉。
+- 目前值已經超過門檻時會警示「設定後 lasting 秒內就會告警」；設定完全相同時回傳 `unchanged`，不發 token。
+- 只支援數值感測器（`v`）。開關類（`bv`，例如 GPIO）的規則可以列出，但不能用這個工具建立。
+- **磁碟空間告警**：`sensor` 用 `get_current_metrics` 回傳的 `free_sensor`，例如 `HDDMonitor:/DiskInfo/Disk C:/Free Disk Space` 搭配 `below=5120`（單位 MB，`unit` 預設為 `MB`）。Linux 的磁碟區名稱是跳脫過的（`Disk @2Fdev@2Fnvme0n1p1`），sensorId 要照原樣用。
+  - 已實機驗證（2026-11-25，DESKTOP-MT3CC6E，C: 剩 4777 MB）：建立 `< 5120 MB for 10 s` 的規則約 11 秒後，agent 送出事件 `THRESHOLD_CHECK_ERROR`（Error、`Threshold Category`），訊息就是規則的 `message`，`extMsg` 帶 `{"min":"5120","v":"4777","status":"oor"}`。刪除規則時會再送一筆 `THRESHOLD_CHECK_INFO`「… normal」（`status: remove`）。
+- **確認告警有沒有觸發**：`list_device_events(category='threshold')`。`details.threshold` 會列出 sensor、當時的值、門檻和狀態（`out_of_range`＝超出門檻、`back_to_normal`、`rule_removed`）。
+- **事件 API 的行為**（`EventMgmt.getDeviceEvents`，2026-11-25 實測）：
+  - `beginTs` 和 `endTs` 都是必填，格式為 UTC 的 `yyyy-MM-dd HH:mm:ss.SSS`，少一個就回 400。
+  - `severity` 只能完全比對（`ERROR`／`WARNING`／`INFORMATION`），所以 `level='warning'` 會依每個等級各查一次再合併。
+  - `category` 用 `CategoryType` 的 label（例如 `THRESHOLD`、`DEVICE`、`POWER`）；`contains` 會先跳脫成一般文字，再對 `message` 做不分大小寫的比對。
+  - 沒有附加資料的事件，`extMsg` 是字串 `"none"`。
+- **感測器是否存在的判斷**：`latestdata?sensorId=` 遇到不存在的 sensor 不會回空陣列，而是把整個 plugin 的資料當成 `itemList[0]` 回傳（2026-11-25 實測）。所以只有 `sensorId` 和查詢的路徑相同的項目才算找到，打錯路徑會被拒絕。
 
 ### 遠端執行是怎麼做的
 
@@ -106,15 +164,17 @@ src/deviceon_mcp/
 └── tools/
     ├── __init__.py     # TOOLSETS 註冊表（有需要確認的動作時自動加上 confirm_action）
     ├── common/         # list_devices、confirm_action
-    ├── diagnose/       # metrics.py、processes.py、windows.py、autostart.py
+    ├── diagnose/       # metrics.py、processes.py、network.py、windows.py、autostart.py
     ├── control/        # capabilities、power、wake（WOL 代理）、autostart（停用排程／服務）、screenshot、data、kvm、protect
-    ├── logs/           # eventlog.py、shutdown.py（關機原因分析）
+    ├── logs/           # eventlog.py（Windows 事件記錄）、events.py（DeviceOn 事件）、shutdown.py（關機原因分析）
+    ├── rules/          # engine.py（門檻告警規則：列出、設定、刪除）
     └── remote/         # command.py
 simulator/
 ├── windows/            # cpu_hog.exe（C#，build.bat 以內建 .NET Framework 4 編譯）
 ├── windows-task/       # mem_leak.exe + install.ps1 / uninstall.ps1（工作排程器觸發的記憶體暴增）
 ├── windows-hang/       # hang_app.exe（WinForms 視窗死結 →「沒有回應」，CPU≈0%、記憶體平穩）
 ├── windows-shutdown/   # pressure_leak.exe + mem_guard.exe（記憶體壓力累積 → 保護性關機，開機後再犯）
+├── windows-screensaver/ # hmi_panel.exe + install.ps1（閒置後螢幕保護／鎖定蓋住 HMI，只能用 run_command 修）
 └── stress_sim.py       # Linux 用的 Python 版
 scripts/
 └── probe_process_fields.py  # 直接看 agent 回報的原始 process 欄位（例如 IsActive）
@@ -205,11 +265,13 @@ echo $env:DEVICEON_BASE_URL     # 應顯示剛才設定的網址
       "mcp__deviceon__analyze_metric_periodicity",
       "mcp__deviceon__get_current_metrics",
       "mcp__deviceon__capture_top_processes",
+      "mcp__deviceon__measure_network_throughput",
       "mcp__deviceon__find_unresponsive_windows",
       "mcp__deviceon__get_device_capabilities",
       "mcp__deviceon__request_kill_process",
       "mcp__deviceon__take_screenshot",
       "mcp__deviceon__fetch_device_log",
+      "mcp__deviceon__list_device_events",
       "mcp__deviceon__request_power_action",
       "mcp__deviceon__request_set_data",
       "mcp__deviceon__request_kvm_session",
@@ -221,7 +283,10 @@ echo $env:DEVICEON_BASE_URL     # 應顯示剛才設定的網址
       "mcp__deviceon__wait_for_device_online",
       "mcp__deviceon__analyze_last_shutdown",
       "mcp__deviceon__request_configure_wol",
-      "mcp__deviceon__request_disable_autostart"
+      "mcp__deviceon__request_disable_autostart",
+      "mcp__deviceon__list_alert_rules",
+      "mcp__deviceon__request_set_alert_rule",
+      "mcp__deviceon__request_delete_alert_rule"
     ],
     "ask": [
       "mcp__deviceon__confirm_action"
@@ -236,7 +301,7 @@ echo $env:DEVICEON_BASE_URL     # 應顯示剛才設定的網址
 - 讀取類工具自動放行，Demo 時不會一直跳出確認視窗。
 - `confirm_action` 一律詢問：就算 Agent 誤以為使用者已經同意，Claude Code 也會再跳出確認視窗。加上 server 端的 token 機制，總共有兩道關卡。
 - `request_*` 可以放行，因為它們只回傳摘要和 token，不會改變裝置。
-- 要開啟 control／logs／remote，在 `.mcp.json` 的 env 設 `"DEVICEON_TOOLSETS": "common,diagnose,control,logs"`；`remote` 另外要加 `"DEVICEON_ALLOW_REMOTE_COMMAND": "true"`。
+- 要開啟 control／logs／rules／remote，在 `.mcp.json` 的 env 設 `"DEVICEON_TOOLSETS": "common,diagnose,control,logs,rules"`；`remote` 另外要加 `"DEVICEON_ALLOW_REMOTE_COMMAND": "true"`。
 - `MCP_TOOL_TIMEOUT`（毫秒）：`capture_top_processes` 最長會執行 600 秒，設為 11 分鐘可以避免工具執行到一半被中斷。
 
 ### （選用）YOLO 模式：跳過確認
@@ -266,7 +331,7 @@ setx DEVICEON_AUTO_CONFIRM "run_command"      # 只讓遠端指令免確認（�
 # setx DEVICEON_AUTO_CONFIRM "all"            # 全部免確認，包括關機、還原，不建議
 ```
 
-可用的名稱：`run_command`、`kill_process`、`power`、`set_data`、`kvm`、`protection`、`recovery`、`wol_config`、`disable_autostart`，或 `all`。
+可用的名稱：`run_command`、`kill_process`、`power`、`set_data`、`kvm`、`protection`、`recovery`、`wol_config`、`disable_autostart`、`set_alert_rule`、`delete_alert_rule`，或 `all`。
 
 **步驟 3：確認列出的動作所屬的 toolset 有開**。例如 `run_command` 需要 `DEVICEON_TOOLSETS` 包含 `remote`，並設定 `DEVICEON_ALLOW_REMOTE_COMMAND=true`；`kill_process`、`power` 等需要 `control`。沒開的話 server 會拒絕啟動。
 
@@ -340,7 +405,7 @@ OpenClaw 用標準 MCP client 連線即可，不需要修改這個 server。實�
 
 1. **工具呼叫的 timeout 至少 11 分鐘**，否則 `capture_top_processes` 會被中斷。
 2. **`confirm_action` 需要人工核准。** 如果 OpenClaw 支援依工具設定核准規則，請對這個工具開啟。如果不支援，就只剩 server 端的兩段式 token 這一道關卡；server 的 `instructions` 和工具描述都有要求 Agent 先詢問使用者，但這只靠模型自律。
-3. **依 ServerClaw 的工單類型選擇 toolset**：每種工單用不同的 `DEVICEON_TOOLSETS` 設定啟動（例如只看不動的巡檢工單用 `common,diagnose,logs`；需要排除問題、可能要 kill 或重開機的工單再加上 `control`）。
+3. **依 ServerClaw 的工單類型選擇 toolset**：每種工單用不同的 `DEVICEON_TOOLSETS` 設定啟動（例如只看不動的巡檢工單用 `common,diagnose,logs`；需要排除問題、可能要 kill 或重開機的工單再加上 `control`；要調整告警門檻的加上 `rules`）。
 
 ## （選用）HTTP 模式
 

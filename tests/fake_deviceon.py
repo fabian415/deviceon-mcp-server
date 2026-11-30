@@ -22,6 +22,8 @@ from urllib.parse import parse_qs
 
 import httpx
 
+from deviceon_mcp.senml import flatten_sensors
+
 DID = 7
 AGENT_ID = "00000001-0000-0000-0000-000BAB578433"
 STEP_MS = 5_000
@@ -39,6 +41,16 @@ LEAK_HOLD_MS = 30_000
 # Wake-on-LAN relay on the same /23 but a different /24 (like 172.22.12.255 / 172.22.13.77 on the real LAN)
 RELAY_DID = 8
 RELAY_AGENT_ID = "00000001-0000-0000-0000-0000000000AA"
+
+
+def _arrays_as_groups(obj):
+    """HDDMonitor keeps groups in arrays ("DiskInfo": [{"bn": "Disk C:", "e": [...]}]); DeviceOn still
+    addresses them as /DiskInfo/Disk C:/... . Turn such arrays into nested groups for flatten_sensors."""
+    if isinstance(obj, dict):
+        return {k: _arrays_as_groups(v) for k, v in obj.items()}
+    if isinstance(obj, list) and obj and all(isinstance(i, dict) and i.get("bn") for i in obj):
+        return {i["bn"]: _arrays_as_groups(i) for i in obj}
+    return obj
 
 
 def _e(name, value):
@@ -74,6 +86,19 @@ class FakeDeviceOn:
         self.screenshot_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
         self.set_data_calls: list[dict] = []
         self.modbus = {"/Coils/LED0": False, "/Discrete Inputs/Input0": True, "/Holding Registers/Data0": 5}
+        # HDDMonitor DiskInfo, MB (shape of DESKTOP-MT3CC6E / nvorinnxafer750a1, 2026-11-25)
+        self.disks = {"Disk C:": (60390, 4777), "Disk D:": (476809, 467131)}
+        self.drive_health = 88
+        # DeviceOn events: dicts shaped like GET /v1/events/devices items, plus "_cat" = CategoryType label
+        self.events: list[dict] = []
+        self.event_queries: list[dict] = []
+        # NetMonitor (shapes from DESKTOP-MT3CC6E / wun-NB141205 / nvorinnxafer750a1, 2026-11-25).
+        # Ethernet 2: 1 Gbps link; download = recv_mbps(t). The live copy is a day old until an
+        # intermittent report for NetMonitor refreshes it.
+        self.net_live_until = 0
+        self.net_live_interval_ms = 2000
+        self.net_recv_mbps = lambda t_ms: 850.0 if (t_ms // 6000) % 2 else 150.0
+        self.net_has_full_data = True
         self.kvm_calls: list[dict] = []
         self.protection = {"installed": True, "activated": True, "expired": False, "status": "Connected",
                            "lock": "None", "functionList": "protect,unprotect,remoteinstall,remoteupdate,remoteactivate"}
@@ -95,6 +120,11 @@ class FakeDeviceOn:
         self.relay_connected = True
         self.online_at: int | None = None   # offline device comes back at this fake time (after WOL)
         self.scenario_pressure_until: int | None = None   # memory climbs to 92 % until this time, then no data
+        # Rule engine (RuleEngineMgmt / RuleEngineBean): rules shared by devices, newest per sensor wins
+        self.rule_engines: dict[int, dict] = {}       # id -> {plugin, sensorId, rule (agentId -> placeholder), ts}
+        self.rule_devices: list[dict] = []            # [{rule_id, agent_id, apply_ts}]
+        self.rule_calls: list[tuple[str, dict]] = []
+        self._next_rule_id = 400
 
     # -- simulated signal -----------------------------------------------
     def alive(self) -> bool:
@@ -229,8 +259,100 @@ class FakeDeviceOn:
             data = [{"id": i + 1, "event": r["event"], "requestTime": self.now, "responseTime": "2026-11-18T08:28:34Z",
                      "error": self.devlog_error} for i, r in enumerate(self.devlog_requests)][::-1]
             return httpx.Response(200, json={"total": len(data), "data": data})
+        rules = self._rules(m, path, q, body)
+        if rules is not None:
+            return rules
+        if m == "GET" and path == "/rmm/v1/events/devices":
+            return self._events(q)
         if m == "GET" and path.startswith("/rmm/v1/devlog/requests/"):
             return httpx.Response(200, content=b"line one\nline two\n", headers={"content-type": "application/octet-stream"})
+        return None
+
+    # -- events (EventMgmt.getDeviceEvents) -----------------------------------
+    def add_event(self, ts: int, severity: str, cat: str, subtype: str, message: str, ext: dict | None = None) -> None:
+        self.events.append({"unix_ts": ts, "severity": severity.capitalize(), "severity_code": severity.upper(),
+                            "_cat": cat, "category": cat.replace("_", " ").title() + " Category",
+                            "subtype": subtype, "message": message, "extMsg": json.dumps(ext) if ext else "none",
+                            "agent_id": AGENT_ID, "agent_name": "Line-B-AOI-03", "type": "Device",
+                            "account_id": 0, "account_name": "none", "sessionid": "none"})
+
+    def _events(self, q: dict) -> httpx.Response:
+        self.event_queries.append(q)
+        if not q.get("beginTs") or not q.get("endTs"):
+            return httpx.Response(400, json={"errorCode": 1, "description": "beginTs / endTs"})
+        if not q.get("agentId") or not (q.get("amount") or (q.get("pageSize") and q.get("no"))):
+            return httpx.Response(400, json={"errorCode": 1})
+        fmt = "%Y-%m-%d %H:%M:%S.%f"
+        begin = int(datetime.strptime(q["beginTs"], fmt).replace(tzinfo=timezone.utc).timestamp() * 1000)
+        end = int(datetime.strptime(q["endTs"], fmt).replace(tzinfo=timezone.utc).timestamp() * 1000)
+        cats = q["category"].split("|") if q.get("category") else None
+        out = [e for e in self.events
+               if e["agent_id"] in q["agentId"].split("|") and begin <= e["unix_ts"] < end
+               and (not q.get("severity") or e["severity_code"] == q["severity"].upper())
+               and (cats is None or e["_cat"] in cats)
+               and (not q.get("like_condition") or re.search(q["like_condition"], e[q["like_field"]], re.I))]
+        out.sort(key=lambda e: e["unix_ts"], reverse=q.get("orderType") == "DESC")
+        out = [{k: v for k, v in e.items() if k != "_cat"} for e in out[: int(q["amount"])]]
+        return httpx.Response(200, json={"total": len(out), "events": out})
+
+    # -- rule engine ------------------------------------------------------
+    def add_rule(self, agent_id: str, plugin: str, sensor_id: str, rule: dict) -> int:
+        """Like RuleEngineBean.addRuleEngine / syncRuleEngine2Database, including the purge bug."""
+        content = json.dumps(rule, sort_keys=True).replace(agent_id, "<agentId>")
+        rid = next((i for i, r in self.rule_engines.items() if r["sensorId"] == sensor_id and r["content"] == content), None)
+        if rid is None:
+            rid = self._next_rule_id
+            self._next_rule_id += 1
+            self.rule_engines[rid] = {"plugin": plugin, "sensorId": sensor_id, "content": content,
+                                      "createTs": self.now, "updateTs": self.now}
+        if not any(d["rule_id"] == rid and d["agent_id"] == agent_id for d in self.rule_devices):
+            self.rule_devices.append({"rule_id": rid, "agent_id": agent_id, "apply_ts": self.now})
+            self.now += 1
+        # sqlPurifyRuleEngineDevice: superseded rules of this agent lose ALL their device mappings
+        mine = sorted((d for d in self.rule_devices if d["agent_id"] == agent_id),
+                      key=lambda d: d["apply_ts"], reverse=True)
+        seen, stale = set(), set()
+        for d in mine:
+            sid = self.rule_engines[d["rule_id"]]["sensorId"]
+            if sid in seen:
+                stale.add(d["rule_id"])
+            else:
+                seen.add(sid)
+        self.rule_devices = [d for d in self.rule_devices if d["rule_id"] not in stale]
+        used = {d["rule_id"] for d in self.rule_devices}
+        self.rule_engines = {i: r for i, r in self.rule_engines.items() if i in used}
+        return rid
+
+    def _rules(self, m: str, path: str, q: dict, body: dict) -> httpx.Response | None:
+        if m == "GET" and path == "/rmm/v1/rule-engines":
+            agent = q.get("agentId")
+            ids = [d["rule_id"] for d in self.rule_devices if d["agent_id"] == agent] if agent else list(self.rule_engines)
+            out = []
+            for i in ids:
+                r = self.rule_engines[i]
+                content = r["content"].replace("<agentId>", agent) if agent else r["content"].replace("<agentId>", "&lt;agentId&gt;")
+                out.append({"ruleId": i, "plugin": r["plugin"], "sensorId": r["sensorId"], "rule": json.loads(content),
+                            "createTs": r["createTs"], "updateTs": r["updateTs"]})
+            return httpx.Response(200, json={"rules": out})
+        if m == "POST" and path == "/rmm/v1/rule-engines":
+            assert body["agentId"] and body["plugin"] and body["sensorId"] and isinstance(body["rule"], dict), body
+            assert body["sensorId"].startswith(body["plugin"] + "/"), body
+            self.rule_calls.append(("POST", body))
+            self.add_rule(body["agentId"], body["plugin"], body["sensorId"], body["rule"])
+            return httpx.Response(200, json={"result": True})
+        if m == "DELETE" and path.startswith("/rmm/v1/rule-engines/"):
+            rid = int(path.rsplit("/", 1)[1])
+            self.rule_calls.append(("DELETE", {"rule_id": rid, **q}))
+            if rid not in self.rule_engines:
+                return httpx.Response(404, json={"errorCode": 1})
+            agent = q.get("agentId")
+            self.rule_devices = [d for d in self.rule_devices
+                                 if not (d["rule_id"] == rid and (agent is None or d["agent_id"] == agent))]
+            used = {d["rule_id"] for d in self.rule_devices}
+            self.rule_engines = {i: r for i, r in self.rule_engines.items() if i in used}
+            return httpx.Response(200, json={"result": True})
+        if m in ("PUT", "PATCH") and path.startswith("/rmm/v1/rule-engines"):
+            raise AssertionError(f"{m} {path} changes a shared rule for many devices; the MCP server must not call it")
         return None
 
     def _modbus_pm(self) -> dict:
@@ -247,7 +369,7 @@ class FakeDeviceOn:
 
     def _device(self) -> dict:
         plugins = ("ProcessMonitor", "SUSIControl", "terminal", "power_onoff", "screenshot", "remote_kvm",
-                   "protection", "recovery", "Syslog", "Modbus_Handler")
+                   "protection", "recovery", "Syslog", "Modbus_Handler", "RuleEngine", "HDDMonitor", "NetMonitor")
         return {
             "did": DID, "name": "Line-B-AOI-03", "agentId": AGENT_ID, "connected": self.is_connected(),
             "ostype": self.ostype, "localip": "10.0.0.31", "cpuname": "Intel Core i5", "mac": "000BAB578433",
@@ -320,17 +442,33 @@ class FakeDeviceOn:
             return httpx.Response(403, json={"errorCode": 1104, "description": "permission denied"})
         # DeviceCtrl rejects non-integer interval/timeout
         assert isinstance(body["interval"], int) and isinstance(body["timeout"], int), body
-        assert body["agentid"] == AGENT_ID and body["plugin"] == "ProcessMonitor", body
+        assert body["agentid"] == AGENT_ID and body["plugin"] in ("ProcessMonitor", "NetMonitor"), body
         if not self.connected:
             return httpx.Response(400, json={"errorCode": 1, "description": "device offline"})
         self.intermittent_calls.append(body)
-        if not self.agent_ignores_live:
+        if body["plugin"] == "NetMonitor":
+            self.net_live_interval_ms = body["interval"] * 1000
+            self.net_live_until = self.now + body["timeout"] * 1000
+        elif not self.agent_ignores_live:
             self.live_interval_ms = body["interval"] * 1000
             self.live_until = self.now + body["timeout"] * 1000
         return httpx.Response(200, json={"result": True})
 
     def _latest(self, q: dict) -> httpx.Response:
         plugin = q["plugin"]
+        if q.get("sensorId"):
+            # DataMgmt with sensorId answers a flat itemList (verified on DESKTOP-MT3CC6E, 2026-11-25)
+            full = json.loads(self._latest({k: v for k, v in q.items() if k != "sensorId"}).content)
+            flat = flatten_sensors(_arrays_as_groups(full.get(plugin) or {}))
+            if q["sensorId"] in flat:
+                val = flat[q["sensorId"]]
+                key = "bv" if isinstance(val, bool) else ("sv" if isinstance(val, str) else "v")
+                items = [{"agentId": AGENT_ID, key: val, "n": q["sensorId"].rsplit("/", 1)[-1],
+                          "sensorId": q["sensorId"], "ts": self.now}]
+            else:
+                # Real DeviceOn: an unknown sensorId answers the plugin's whole payload (2026-11-25)
+                items = [full[plugin]] if plugin in full else []
+            return httpx.Response(200, json={"connected": self.is_connected(), "itemList": items})
         if plugin == "ProcessMonitor":
             if q.get("source") == "autoreport":
                 body = self._periodic_pm()
@@ -338,6 +476,16 @@ class FakeDeviceOn:
                 body = self._live_pm()
         elif plugin == "Modbus_Handler":
             body = self._modbus_pm()
+        elif plugin == "NetMonitor":
+            body = self._net(autoreport=q.get("source") == "autoreport")
+            if body is None:
+                return httpx.Response(404, json={"errorCode": 1})
+        elif plugin == "HDDMonitor":
+            body = {"handler": "HDDMonitor", "ts": self.now,
+                    "hddInfoList": [{"bn": "Disk0", "e": [_e("health", self.drive_health), _e("hddTemp", 32)]},
+                                    {"bn": "Disk1", "e": [_e("health", 100), _e("hddTemp", 0)]}],
+                    "DiskInfo": [{"bn": bn, "e": [_e("Total Disk Space", t), _e("Free Disk Space", f)]}
+                                 for bn, (t, f) in self.disks.items()]}
         elif plugin == "SUSIControl":
             body = {"handler": "SUSIControl", "Hardware Monitor": {"bn": "Hardware Monitor", "Temperature": {
                 "bn": "Temperature", "e": [_e("CPU", 78.0 if self.in_peak(self.now) else 48.0), _e("SYS", 40.0)]}}}
@@ -384,6 +532,46 @@ class FakeDeviceOn:
             procs.append(proc(self.stress_pid, self.stress_name, "op", cpu))
         return {"handler": "ProcessMonitor", "agentId": AGENT_ID,
                 "Process Monitor Info": procs, "System Monitor Info": self._system_info(ts), "ts": ts, "opTS": ts}
+
+    # -- NetMonitor payloads ----------------------------------------------
+    def _net(self, autoreport: bool) -> dict | None:
+        if autoreport:
+            ts = self.now - self.now % 60_000
+        elif self.now < self.net_live_until:
+            ts = self.now - self.now % self.net_live_interval_ms
+        elif self.net_live_until:
+            ts = self.net_live_until - self.net_live_until % self.net_live_interval_ms
+        elif self.net_has_full_data:
+            ts = self.start - 24 * 3600_000
+        else:
+            return None
+        sample_t = ts - ts % 6000      # the agent refreshes its values every ~6 s
+        recv = self.net_recv_mbps(sample_t)
+        adapters = [
+            # bn, name, description, status, link Mbps, send %, recv %, send B/s, recv B/s
+            ("Index2@2DEthernet 2", "Ethernet 2", "Intel(R) Ethernet Controller X550", "Connected", 1000,
+             2.0, recv / 1000 * 100, 250_000, 0),                     # Windows: recvDataInterval stays 0
+            ("Index1@2D乙太網路", "乙太網路", "Intel(R) Ethernet Connection I219-LM",
+             "Connected", 100, 0.5, 1.0, 62_500, 0),                  # localized name (wun-NB141205)
+            ("Index13@2Dbr-9a7b92161973", "br-9a7b92161973", "", "Connected", 10000,
+             0.0, 0.0, 0, 0),                                          # idle docker bridge (Ubuntu)
+            ("Index3@2DvEthernet (WSL)", "vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter", "Connected", 4294,
+             0.0, 0.0, 1000, 0),                                       # link speed overflow
+            ("Index5@2DWi-Fi", "Wi-Fi", "Intel(R) Wi-Fi 6E AX210", "Disconnect", 0, 0.0, 0.0, 0, 0),
+        ]
+        items = []
+        for bn, name, desc, status, link, s_pct, r_pct, s_b, r_b in adapters:
+            if autoreport:
+                items.append({"bn": bn, "e": [_e("netUsage", s_pct + r_pct)]})
+            else:
+                items.append({"bn": bn, "e": [
+                    _e("adapterName", name), _e("adapterDescription", desc), _e("type", "Ethernet"),
+                    _e("netStatus", status), _e("Link SpeedMbps", link), _e("netUsage", s_pct + r_pct),
+                    _e("sendDataInterval", s_b), _e("sendThroughput", s_pct),
+                    _e("recvDataInterval", r_b), _e("recvThroughput", r_pct)]})
+        if autoreport:
+            items += items[:2]    # Ubuntu's auto-report repeats adapters
+        return {"handler": "NetMonitor", "ts": ts, "netMonInfoList": items}
 
     def _live_pm(self) -> dict:
         if self.now < self.live_until:

@@ -48,7 +48,7 @@ def register_confirm_action(mcp: FastMCP, deps: Deps) -> None:
     ) -> dict:
         """Carry out an action prepared by a request_* tool. Only call after the user explicitly agreed.
 
-        Works for every request_* tool (kill, power, data, KVM, protection, recovery, run command).
+        Works for every request_* tool (kill, power, data, KVM, protection, recovery, alert rules, run command).
         Tokens are single-use and expire after a few minutes.
         """
         return await actions.confirm_action(deps, confirm_token)

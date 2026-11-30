@@ -67,6 +67,41 @@ async def test_current_metrics_reads_cpu_memory_temperature(deps):
     assert "/Hardware Monitor/Temperature/CPU" in r["temperatures"]["readings_c"]
 
 
+async def test_current_metrics_reports_disk_space_and_health(deps, fake):
+    r = await metrics.get_current_metrics(deps, DID)
+    vols = {v["volume"]: v for v in r["disks"]["volumes"]}
+    assert vols["C:"] == {"volume": "C:", "total_mb": 60390, "free_mb": 4777, "used_pct": 92.1,
+                          "free_sensor": "HDDMonitor:/DiskInfo/Disk C:/Free Disk Space"}
+    assert vols["D:"]["used_pct"] == 2.0
+    drives = {d["drive"]: d for d in r["disks"]["drives"]}
+    assert drives["Disk0"] == {"drive": "Disk0", "health_pct": 88, "temp_c": 32}
+    assert drives["Disk1"]["temp_c"] is None          # 0 = not reported by the drive
+    assert r["disks"]["data_age_sec"] == 0
+    low = [n for n in r["notes"] if "volume C:" in n]
+    assert low and "request_set_alert_rule(sensor='HDDMonitor:/DiskInfo/Disk C:/Free Disk Space'" in low[0]
+    assert not any("volume D:" in n for n in r["notes"])
+    hdd_reads = [q for q in fake.requests if "plugin=HDDMonitor" in str(q.url)]
+    assert hdd_reads and all("source=autoreport" in str(q.url) for q in hdd_reads)
+
+
+async def test_low_drive_health_is_noted_without_low_space(deps, fake):
+    fake.drive_health = 12
+    fake.disks = {"Disk C:": (500_000, 400_000)}
+    r = await metrics.get_current_metrics(deps, DID)
+    assert any("Disk0 health is 12%" in n for n in r["notes"])
+    assert not any("full" in n for n in r["notes"])
+
+
+def test_parse_disks_unescapes_linux_volume_names():
+    body = {"DiskInfo": [{"bn": "Disk @2Fdev@2Fnvme0n1p1",
+                          "e": [{"n": "Total Disk Space", "v": 118148}, {"n": "Free Disk Space", "v": 70155}]}]}
+    vols, drives = metrics.parse_disks(body)
+    assert vols[0]["volume"] == "/dev/nvme0n1p1" and vols[0]["used_pct"] == 40.6
+    # the sensorId keeps DeviceOn's escaped form (verified with latestdata?sensorId= on Ubuntu)
+    assert vols[0]["free_sensor"] == "HDDMonitor:/DiskInfo/Disk @2Fdev@2Fnvme0n1p1/Free Disk Space"
+    assert drives == []
+
+
 async def test_capture_finds_stress_process(deps):
     r = await processes.capture_top_processes(deps, DID, duration_sec=200, samples=21)
     assert r["system_cpu"]["spike_observed"] is True

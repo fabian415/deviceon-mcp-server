@@ -9,6 +9,7 @@ from deviceon_mcp.tools import register_toolsets
 ALL = {
     "list_devices", "analyze_metric_periodicity", "get_current_metrics",
     "capture_top_processes", "find_unresponsive_windows", "find_process_autostart",
+    "measure_network_throughput",
 }
 
 
