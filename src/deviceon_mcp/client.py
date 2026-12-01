@@ -325,6 +325,80 @@ class DeviceOnClient:
             params["like_condition"] = contains
         return await self._request("GET", "/v1/events/devices", params=params) or {}
 
+    # ---- OTA (WebApp com.rest.ota; paths have no /v1) --------------------
+    #
+    # Status endpoints poll their table until it returns something, sleeping 100 ms up to the
+    # "Timeout" header (default 1000 ms) when the answer is empty. "Timeout: 0" = one query.
+    # List answers are wrapped by OTARestfulBase.setCoat as {"total": n, "e": [...]}.
+
+    _OTA_HEADERS = {"Timeout": "0"}
+
+    @staticmethod
+    def _coat(data: Any) -> list[dict]:
+        items = data.get("e") if isinstance(data, dict) else data
+        return [i for i in items or [] if isinstance(i, dict)]
+
+    async def ota_install_status(self, agent_id: str) -> list[dict]:
+        """GET /upgradecontrol/bydevice/install/status: downloads/deploys/uninstalls in progress on one device.
+
+        Items are UpgradeStatusInfo: {devID, pkgName, pkgType, version?, statusCode, errorCode, msg,
+        percent, action, retryCnt, ts, title?}. statusCode is an EStatusCode name (DOWNLOADING, ...).
+        """
+        data = await self._request("GET", "/upgradecontrol/bydevice/install/status",
+                                   params={"agentId": agent_id}, headers=self._OTA_HEADERS)
+        return self._coat(data)
+
+    async def ota_last_failed(self, agent_id: str) -> list[dict]:
+        """GET /upgradecontrol/bydevice/lastfailed/upgradestatus?statusType=LFS: latest failed status per package type.
+
+        Backend bug (InformationsFromDB.fromDeviceUpgradeStatus): the stored numeric error code is
+        turned back into a name with EErrorCode.values()[code], i.e. by ordinal. Names are right only
+        below 40; agent-side codes (SUEC 2001+, image 3000+, CURL 200001+) make the call fail with 500.
+        """
+        data = await self._request("GET", "/upgradecontrol/bydevice/lastfailed/upgradestatus",
+                                   params={"agentId": agent_id, "statusType": "LFS"}, headers=self._OTA_HEADERS)
+        return self._coat(data)
+
+    async def ota_device_summary(self, agent_id: str, begin: datetime, end: datetime,
+                                 page_no: int = 1, obtain_cnt: int = 30) -> dict:
+        """GET /upgradecontrol/bydevice/summary: OTA jobs that included this device, newest first.
+
+        -> {"total": n, "e": [OtaDeviceInfo]} with sessionId, otaTs (epoch ms), otaAct, devId,
+        pkgName, pkgGroup, pkgVer, errorCode (EErrorCode name, derived from the job's events:
+        SUCCESS / DOWNLOAD_FAILED / DEPLOY_FAILED / UNINSTALL_FAILED / WAIT_RESULT / pre-check code),
+        errorMsg (event messages with #TK# translation markers), otaDuration (ms, -1 = n/a).
+        """
+        params = {"agentId": agent_id, "beginTs": format_ts(begin), "endTs": format_ts(end),
+                  "no": page_no, "obtainCnt": obtain_cnt}
+        return await self._request("GET", "/upgradecontrol/bydevice/summary", params=params) or {}
+
+    async def ota_batch_detail(self, session_id: int, success: bool, page_no: int = 1, obtain_cnt: int = 30) -> dict:
+        """GET /upgradecontrol/summary/detail: per-device results of one OTA job (success or failed ones)."""
+        params = {"session": session_id, "success": str(success).lower(), "no": page_no, "obtainCnt": obtain_cnt}
+        return await self._request("GET", "/upgradecontrol/summary/detail", params=params) or {}
+
+    async def ota_installable_devices(self, gid: int, pkg_name: str | None = None,
+                                      group_type: str | None = None, version: str | None = None) -> list[dict]:
+        """GET /otadevicemanager/group/{gid}/devices/caninstall (needs GetDevice).
+
+        Online devices of the group whose agent tag matches the package and that do not already have
+        this version, minus devices with an install of the package in progress. Pass pkg_name, or
+        group_type + version. -> [{did, agentid, name, installable}].
+        """
+        params: dict[str, Any] = {}
+        if pkg_name:
+            params["pkgName"] = pkg_name
+        else:
+            params["groupType"] = group_type
+            params["version"] = version
+        data = await self._request("GET", f"/otadevicemanager/group/{gid}/devices/caninstall", params=params)
+        return self._coat(data)
+
+    async def ota_device_schedules(self, agent_id: str) -> list[dict]:
+        """GET /schedulecontrol/somedevice/schedule: OTA schedules that apply to one device (own and group ones)."""
+        data = await self._request("GET", "/schedulecontrol/somedevice/schedule", params={"agentId": agent_id})
+        return self._coat(data)
+
     # ---- device log (Syslog plugin) -------------------------------------
 
     async def devlog_event_types(self, agent_id: str) -> list[str]:

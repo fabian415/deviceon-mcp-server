@@ -100,7 +100,7 @@ class FakeDeviceOn:
         self.net_recv_mbps = lambda t_ms: 850.0 if (t_ms // 6000) % 2 else 150.0
         self.net_has_full_data = True
         self.kvm_calls: list[dict] = []
-        self.protection = {"installed": True, "activated": True, "expired": False, "status": "Connected",
+        self.protection = {"enable": False, "installed": True, "activated": True, "expired": False, "status": "Connected",
                            "lock": "None", "functionList": "protect,unprotect,remoteinstall,remoteupdate,remoteactivate"}
         self.recovery = {"installed": True, "activated": True, "expired": False, "asz": True, "status": "Connected",
                          "lock": "None", "functionList": "backup,recovery,remoteinstall,remoteupdate,remoteactivate"}
@@ -125,6 +125,20 @@ class FakeDeviceOn:
         self.rule_devices: list[dict] = []            # [{rule_id, agent_id, apply_ts}]
         self.rule_calls: list[tuple[str, dict]] = []
         self._next_rule_id = 400
+        # OTA (com.rest.ota + DeviceGroupMgmt upgrade fields), shapes from the backend source (2026-12)
+        self.lock = "None"
+        self.agent_version = "1.5.2"
+        self.ota_agent_update = False
+        self.ota_image: dict | None = None         # upgradeimg object of the device list entry
+        self.ota_install_status: list[dict] = []   # UpgradeStatusInfo items (bydevice/install/status)
+        self.ota_last_failed: list[dict] | int = []   # items, or an HTTP status to fail with
+        self.ota_jobs: list[dict] = []             # OtaDeviceInfo items (bydevice/summary), newest first
+        self.ota_summary_status = 200
+        self.ota_batches: dict[int, list[dict]] = {}   # session -> OtaBatchResultInfo items
+        self.ota_installable: dict[int, list[str]] = {1: [AGENT_ID]}   # gid -> agent ids offered
+        self.ota_known_types = {"WISEAgent", "BIOS", "OSImage"}
+        self.ota_schedules: list[dict] = []
+        self.ota_requests: list[tuple[str, dict, str | None]] = []   # (path, query, Timeout header)
 
     # -- simulated signal -----------------------------------------------
     def alive(self) -> bool:
@@ -262,6 +276,9 @@ class FakeDeviceOn:
         rules = self._rules(m, path, q, body)
         if rules is not None:
             return rules
+        ota = self._ota(req, m, path, q)
+        if ota is not None:
+            return ota
         if m == "GET" and path == "/rmm/v1/events/devices":
             return self._events(q)
         if m == "GET" and path.startswith("/rmm/v1/devlog/requests/"):
@@ -294,6 +311,57 @@ class FakeDeviceOn:
         out.sort(key=lambda e: e["unix_ts"], reverse=q.get("orderType") == "DESC")
         out = [{k: v for k, v in e.items() if k != "_cat"} for e in out[: int(q["amount"])]]
         return httpx.Response(200, json={"total": len(out), "events": out})
+
+    # -- OTA ----------------------------------------------------------------
+    def add_ota_event(self, ts: int, severity: str, subtype: str, pkg: str, stage: str,
+                      error_text: str = "Success", errno: int | None = None, sw_result: str = "") -> None:
+        """An OTA result event exactly as DeviceUpgradeEventHandler.handleEvent writes it."""
+        msg = (f"{pkg} #TK#{stage} finished#TK##TK#. Result:#TK# "
+               + (f"({errno})" if errno is not None else "") + f"#TK#{error_text}#TK##TK#.#TK#")
+        if sw_result:
+            msg += "\n" + sw_result
+        self.add_event(ts, severity, "OTA", subtype, msg)
+
+    def _ota(self, req: httpx.Request, m: str, path: str, q: dict) -> httpx.Response | None:
+        if m != "GET":
+            return None
+        coat = lambda items: httpx.Response(200, json={"total": len(items), "e": items})  # noqa: E731
+        if path.startswith("/rmm/upgradecontrol/") or path.startswith("/rmm/schedulecontrol/") \
+                or path.startswith("/rmm/otadevicemanager/"):
+            self.ota_requests.append((path, q, req.headers.get("Timeout")))
+        if path == "/rmm/upgradecontrol/bydevice/install/status":
+            return coat(self.ota_install_status if q.get("agentId") == AGENT_ID else [])
+        if path == "/rmm/upgradecontrol/bydevice/lastfailed/upgradestatus":
+            if isinstance(self.ota_last_failed, int):
+                return httpx.Response(self.ota_last_failed, text="java.lang.ArrayIndexOutOfBoundsException")
+            return coat(self.ota_last_failed)
+        if path == "/rmm/upgradecontrol/bydevice/summary":
+            if self.ota_summary_status != 200:
+                return httpx.Response(self.ota_summary_status, json={"error": "Unknown error"})
+            if not (q.get("agentId") and q.get("beginTs") and q.get("endTs")):
+                return httpx.Response(400, json={"error": "Invalid argument"})
+            jobs = self.ota_jobs if q["agentId"] == AGENT_ID else []
+            n = int(q.get("obtainCnt", 30))
+            return httpx.Response(200, json={"total": len(jobs), "e": jobs[:n] or None})
+        if path == "/rmm/upgradecontrol/summary/detail":
+            rows = self.ota_batches.get(int(q["session"]), [])
+            ok = q.get("success", "true") == "true"
+            rows = [r for r in rows if (r["errorCode"] == "SUCCESS") == ok]
+            return httpx.Response(200, json={"total": len(rows), "e": rows})
+        mm = re.fullmatch(r"/rmm/otadevicemanager/group/(\d+)/devices/caninstall", path)
+        if mm:
+            if bool(q.get("pkgName")) == bool(q.get("groupType")):
+                return httpx.Response(400, json={"errorCode": 1001})
+            ptype = q.get("groupType") or q["pkgName"].split("-")[0]
+            if ptype not in self.ota_known_types:
+                return httpx.Response(400, json={"errorCode": 1001})
+            gid = int(mm.group(1))
+            rows = [{"did": DID, "agentid": a, "name": "Line-B-AOI-03", "installable": True}
+                    for a in self.ota_installable.get(gid, []) if self.is_connected()]
+            return coat(rows)
+        if path == "/rmm/schedulecontrol/somedevice/schedule":
+            return coat(self.ota_schedules)
+        return None
 
     # -- rule engine ------------------------------------------------------
     def add_rule(self, agent_id: str, plugin: str, sensor_id: str, rule: dict) -> int:
@@ -376,6 +444,8 @@ class FakeDeviceOn:
             "wolmode": self.wolmode, "wolrepeater": self.wolrepeater, "login_unix_ts": 1_795_000_000_000,
             "devicegroups": [{"gid": 1, "name": "Line-B"}],
             "functionList": "wol,shutdown,restart,hibernate",
+            "lock": self.lock, "version": self.agent_version, "tag": "WISEAgent,x86,Windows",
+            "upgrade": self.ota_agent_update, "upgradeapp": False,
             # Like the real API, an offline device reports no plugins (DS054, 2026-11-20).
             "plugins": [{"plugin": p, "normal": True} for p in plugins] if self.is_connected() else [],
         }
@@ -401,6 +471,8 @@ class FakeDeviceOn:
             entry["agentid"] = d["agentId"]
             if d["did"] == DID and self.wolmode == 2:
                 entry["wolrepeatername"] = self._relay()["name"] if self.wolrepeater == RELAY_AGENT_ID else ""
+            # only the list API carries upgradeimg (DeviceGroupMgmt.getDeviceUpgradeImageData)
+            entry["upgradeimg"] = self.ota_image if d["did"] == DID else None
             devs.append(entry)
         like, field = q.get("like"), q.get("likeField", "name")
         if like:

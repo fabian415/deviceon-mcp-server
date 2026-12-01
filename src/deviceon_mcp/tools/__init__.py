@@ -13,7 +13,7 @@ from mcp.server.fastmcp import FastMCP
 
 from ..actions import check_auto_confirm
 from ..deps import Deps
-from . import common, control, diagnose, logs, remote, rules
+from . import common, control, diagnose, logs, ota, remote, rules
 
 TOOLSETS: dict[str, Callable[[FastMCP, Deps], None]] = {
     "common": common.register,
@@ -21,6 +21,7 @@ TOOLSETS: dict[str, Callable[[FastMCP, Deps], None]] = {
     "control": control.register,
     "logs": logs.register,
     "rules": rules.register,  # threshold alert rules (Rule Engine)
+    "ota": ota.register,  # read-only: candidates, status/history, readiness, failure diagnosis
     "remote": remote.register,  # also needs DEVICEON_ALLOW_REMOTE_COMMAND=true
 }
 
