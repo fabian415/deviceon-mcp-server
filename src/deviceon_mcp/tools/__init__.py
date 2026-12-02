@@ -22,8 +22,11 @@ TOOLSETS: dict[str, Callable[[FastMCP, Deps], None]] = {
     "logs": logs.register,
     "rules": rules.register,  # threshold alert rules (Rule Engine)
     "ota": ota.register,  # read-only: candidates, status/history, readiness, failure diagnosis
+    "ota_control": ota.register_control,  # request_ota_install (one device; agent/app/image); implies 'ota'
     "remote": remote.register,  # also needs DEVICEON_ALLOW_REMOTE_COMMAND=true
 }
+# Toolsets that are useless without another one: enabling the first enables the second.
+IMPLIES: dict[str, str] = {"ota_control": "ota"}
 
 
 def register_toolsets(mcp: FastMCP, deps: Deps, names: tuple[str, ...]) -> list[str]:
@@ -32,6 +35,9 @@ def register_toolsets(mcp: FastMCP, deps: Deps, names: tuple[str, ...]) -> list[
         raise RuntimeError(f"unknown toolset(s): {', '.join(unknown)}; available: {', '.join(TOOLSETS)}")
     # 'common' is always included: every other toolset needs device lookup.
     ordered = ["common"] + [n for n in names if n != "common"]
+    for name, needed in IMPLIES.items():
+        if name in ordered and needed not in ordered:
+            ordered.insert(ordered.index(name), needed)
     for name in ordered:
         TOOLSETS[name](mcp, deps)
     if deps.actions:  # some toolset registered request_* tools that need step 2

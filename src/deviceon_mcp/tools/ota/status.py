@@ -14,6 +14,7 @@ Data sources (WebApp com.rest.ota / DeviceGroupMgmt, read 2026-12):
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -24,7 +25,7 @@ from ...deps import Deps
 from ..common.devices import agent_id, device_ref, get_device_checked, ms_to_local_iso
 from . import codes
 
-MAX_GROUPS = 10
+MAX_GROUPS = 50
 _ORDINALS = {name: i for i, name in enumerate(codes.ERROR_CODES)}   # Java enum declaration order
 # EStatusCode values that mean a job is still running (DeviceUpgradeStatusBean's "doing" filter).
 RUNNING = {"IN_DOWNLOAD_QUEUE", "DOWNLOAD_START", "DOWNLOADING", "IN_DEPLOY_QUEUE", "DEPLOY_START",
@@ -90,6 +91,86 @@ def has_update(info: dict, kind: str) -> bool:
             "any": info["agent_update_available"] or info["app_update_available"] or img}[kind]
 
 
+async def portal_package_counts(deps: Deps, rows: list[dict]) -> tuple[dict[str, dict], list[str]]:
+    """agentId -> the Portal's App > My Devices row (newPackageCnt etc.) for the groups of `rows`.
+
+    Returns (rows by agentId, errors). The call needs EditProcess; without it the caller falls back
+    to the upgradeapp flag alone."""
+    gids: list[int] = []
+    for d in rows:
+        for g in d.get("devicegroups") or []:
+            if isinstance(g, dict) and isinstance(g.get("gid"), int) and g["gid"] not in gids:
+                gids.append(g["gid"])
+    out: dict[str, dict] = {}
+    errors: list[str] = []
+    for gid in gids[:MAX_GROUPS]:
+        try:
+            items = await deps.client.ota_group_devices(gid)
+        except DeviceOnError as ex:
+            errors.append(f"group {gid}: {ex}")
+            continue
+        for it in items:
+            aid = it.get("agentId")
+            if aid and (aid not in out or (it.get("newPackageCnt") or 0) > (out[aid].get("newPackageCnt") or 0)):
+                out[aid] = it
+    if len(gids) > MAX_GROUPS:
+        errors.append(f"only the first {MAX_GROUPS} of {len(gids)} device groups were read for package counts.")
+    return out, errors
+
+
+_AGENT_TYPE = re.compile(r"^(WISEAgent|DeviceOnAgent|RMMAgentSetup|WISEAgentSetup|UbuntuAgentSetup|UbuntuWISEAgentSetup)",
+                         re.IGNORECASE)
+MAX_DETAIL_DEVICES = 10
+
+
+async def package_updates(deps: Deps, aid: str) -> list[dict] | None:
+    """Installed software with a newer version in the repository, or None if it cannot be read."""
+    try:
+        items = await deps.client.ota_device_packages(aid)
+    except DeviceOnError:
+        return None
+    out = []
+    for p in items:
+        if p.get("versionIsMax") is not False:
+            continue
+        ptype = p.get("pkgType") or ""
+        out.append({
+            "title": p.get("title") or ptype,
+            "pkg_type": ptype,
+            "installed_version": p.get("pkgVersion"),
+            "latest_version": p.get("versionMaxNum"),
+            "pkg_name": p.get("pkgName"),   # newest package: pass this as pkg_name to check_ota_readiness
+            "is_agent": bool(_AGENT_TYPE.match(ptype) or _AGENT_TYPE.match(p.get("installedPkgName") or "")),
+        })
+    return out
+
+
+def apply_package_updates(info: dict, updates: list[dict] | None) -> dict:
+    """Replace the cached/heuristic app answer with the exact per-package list when it is available."""
+    if updates is None:
+        return info
+    info["updates"] = updates
+    info["updatable_packages"] = len(updates)
+    info["app_update_available"] = any(not u["is_agent"] for u in updates)
+    info["agent_update_available"] = info["agent_update_available"] or any(u["is_agent"] for u in updates)
+    return info
+
+
+def apply_portal_counts(info: dict, portal: dict | None) -> dict:
+    """Merge the live per-account count into update_info's result.
+
+    newPackageCnt counts installed software with a newer version, the agent included, so a count
+    above zero without an agent update means an app update even when the cached upgradeapp is false."""
+    if portal is None:
+        return info
+    n = portal.get("newPackageCnt")
+    if isinstance(n, int):
+        info["updatable_packages"] = n
+        if n > (1 if info["agent_update_available"] else 0):
+            info["app_update_available"] = True
+    return info
+
+
 async def list_ota_candidates(deps: Deps, filter: str | None = None, kind: str = "any",
                               online_only: bool = False, limit: int = 50) -> dict:
     if kind not in ("any", "agent", "app", "image"):
@@ -100,10 +181,24 @@ async def list_ota_candidates(deps: Deps, filter: str | None = None, kind: str =
     except DeviceOnError as ex:
         raise ToolError(f"cannot list devices: {ex}") from ex
     rows = (data or {}).get("devices") or []
-    found, image_platforms = [], 0
+    portal, portal_errors = await portal_package_counts(deps, rows)
+    pre: list[tuple[dict, dict]] = []
     for d in rows:
-        info = update_info(d)
-        image_platforms += info["image"] is not None
+        info = apply_portal_counts(update_info(d), portal.get(agent_id(d)))
+        # "any" keeps devices whose count says something is outdated, so the details below can settle it.
+        if has_update(info, "any") or info.get("updatable_packages"):
+            pre.append((d, info))
+    # Exact per-package list (names to install) for the first few, online devices first.
+    pre.sort(key=lambda di: not di[0].get("connected"))
+    detailed = 0
+    for d, info in pre:
+        if detailed >= MAX_DETAIL_DEVICES:
+            break
+        if info.get("updatable_packages") or info["app_update_available"] or info["agent_update_available"]:
+            apply_package_updates(info, await package_updates(deps, agent_id(d)))
+            detailed += 1
+    found = []
+    for d, info in pre:
         if not has_update(info, kind):
             continue
         lock = d.get("lock")
@@ -119,9 +214,20 @@ async def list_ota_candidates(deps: Deps, filter: str | None = None, kind: str =
             "agent/app: a newer package exists in the OTA repository for the device's agent tag.",
             "image: packages the device's agent already validated as installable (hardware, base version, "
             "storage layout); devices of a supported platform with none listed have nothing validated yet.",
-            "Before installing, run check_ota_readiness(did, pkg_name) on the device.",
+            "Before installing, run check_ota_readiness(did, pkg_name) on the device; `updates[].pkg_name` is "
+            "the full name of the newest package.",
         ],
     }
+    if portal:
+        out["notes"].append("updatable_packages = the Portal's App > My Devices badge (installed software, agent "
+                            "included, with a newer version visible to this account); it is live, while the "
+                            "upgrade/upgradeapp flags are refreshed by a periodic server scan.")
+    if any("updates" not in d and d.get("updatable_packages") for d in found):
+        out["notes"].append(f"`updates` (per-package list) is filled for the first {MAX_DETAIL_DEVICES} devices "
+                            "only; check_ota_readiness(did) shows it for any device.")
+    if portal_errors:
+        out["notes"].append("could not read the Portal's per-device package counts (" + "; ".join(portal_errors)
+                            + "); app updates rely on the periodically refreshed upgradeapp flag and may be missed.")
     if len(found) > limit:
         out["truncated"] = f"{len(found) - limit} more candidates; narrow with filter or kind."
     if out["total_devices"] > len(rows):
@@ -376,3 +482,112 @@ async def get_ota_batch_result(deps: Deps, session_id: int, failed_only: bool = 
             out["notes"] = ["Same reason on many devices points to the package or the storage; different reasons "
                             "point to the devices. diagnose_ota_failure(did) digs into one device."]
     return out
+
+
+# wait_for_ota_completion: an app job can finish in ~20 s, before the first poll, so jobs that ended
+# shortly before the wait started count too.
+WAIT_LOOKBACK_MS = 10 * 60_000
+# After a job leaves the running list, the summary may need a moment to record its result.
+RESULT_GRACE_SEC = 120
+
+
+def _pkg_matches(item: dict, pkg_name: str | None) -> bool:
+    """pkg_name is a full package name or an app's groupType (a new app install knows only that one):
+    prefix of the package name or of its type ('bbb' matches type 'bbb(win,x64,x86)')."""
+    if not pkg_name:
+        return True
+    want = pkg_name.lower()
+    return any(str(item.get(k) or "").lower().startswith(want) for k in ("pkgName", "pkgType", "pkgGroup"))
+
+
+async def _newest_job(deps: Deps, aid: str, since_ms: int, pkg_name: str | None) -> dict | None:
+    begin = datetime.fromtimestamp(since_ms / 1000, tz=timezone.utc)
+    end = datetime.fromtimestamp(deps.now_ms() / 1000, tz=timezone.utc) + timedelta(minutes=1)
+    try:
+        data = await deps.client.ota_device_summary(aid, begin, end, obtain_cnt=10)
+    except DeviceOnError:
+        return None
+    for e in (data or {}).get("e") or []:
+        if not isinstance(e, dict) or not _pkg_matches(e, pkg_name):
+            continue
+        ts = e.get("otaTs")
+        if isinstance(ts, (int, float)) and ts < since_ms:
+            continue
+        return history_item(e)
+    return None
+
+
+async def wait_for_ota_completion(deps: Deps, did: int, pkg_name: str | None = None, timeout_sec: int = 1800,
+                                  poll_sec: int = 15, progress=None) -> dict:
+    timeout_sec = max(30, min(timeout_sec, 3600))
+    poll_sec = max(5, min(poll_sec, 120))
+    start = deps.now_ms()
+    since = start - WAIT_LOOKBACK_MS
+    dev = await get_device_checked(deps, did)
+    aid = agent_id(dev)
+    seen: list[dict] = []        # distinct (status, percent) steps, for the report
+    last: dict | None = None     # newest running item
+    idle_since: float | None = None   # waited_sec when no job was running any more
+    offline_sec = 0
+
+    def report(result: str, **extra) -> dict:
+        out = {"device": {**device_ref(dev), "online": bool(dev.get("connected")),
+                          "agent_version": dev.get("version")},
+               "package": pkg_name or (last or {}).get("package"), "result": result,
+               "waited_sec": round((deps.now_ms() - start) / 1000), "steps": seen[-10:]}
+        if offline_sec:
+            out["offline_sec"] = offline_sec
+        lock = dev.get("lock")
+        if lock not in (None, "", codes.NONE_LOCK):
+            out["device"]["locked_by"] = lock
+        out.update(extra)
+        return {k: v for k, v in out.items() if v not in (None, [], "")}
+
+    while True:
+        waited = (deps.now_ms() - start) / 1000
+        try:
+            running = [_running_item(s) for s in await deps.client.ota_install_status(aid)
+                       if s.get("statusCode") in RUNNING and _pkg_matches(s, pkg_name)]
+        except DeviceOnError:
+            running = None          # unknown this round; keep waiting
+        if running:
+            last, idle_since = running[0], None
+            step = {"status": last.get("status"), "percent": last.get("percent")}
+            if not seen or {k: seen[-1].get(k) for k in step} != step:
+                seen.append({**{k: v for k, v in step.items() if v is not None}, "at_sec": round(waited)})
+        elif running == []:
+            idle_since = waited if idle_since is None else idle_since
+            job = await _newest_job(deps, aid, since, pkg_name)
+            if job and job.get("result") != "no_result_yet":
+                ok = job.get("result") in ("success", "already_installed")
+                nxt = ("Done." if ok and dev.get("connected") else
+                       "Installed; the device is still offline (restarting?). wait_for_device_online(did) if needed."
+                       if ok else "Call diagnose_ota_failure(did) for the cause and the fix.")
+                return report(job["result"], finished=True, job=job, next_step=nxt)
+            if waited - idle_since >= RESULT_GRACE_SEC and dev.get("connected"):
+                if job is None and last is None:
+                    return report("not_found", finished=False,
+                                  next_step="No OTA job for this device/package is running or ended in the last "
+                                            "10 minutes. Check get_ota_status(did).")
+                return report("no_result_recorded", finished=True, last_progress=last,
+                              next_step="The job is no longer running but no result was recorded yet; check "
+                                        "get_ota_status(did) in a few minutes.")
+        if waited >= timeout_sec:
+            return report("timeout", finished=False, last_progress=last,
+                          next_step="Still running. Call wait_for_ota_completion again to keep waiting, or "
+                                    "get_ota_status(did).")
+        if progress:
+            if not dev.get("connected"):
+                msg = f"{dev.get('name')} is offline (restarting during the update?)"
+            elif last and running:
+                pct = last.get("percent")
+                msg = f"{last.get('package')}: {last.get('status')}" + (f" {pct}%" if pct is not None else "")
+            else:
+                msg = f"waiting for the OTA result of {dev.get('name')}"
+            pct = (last or {}).get("percent") if running else None
+            await progress(float(pct) if isinstance(pct, (int, float)) else waited,
+                           100.0 if isinstance(pct, (int, float)) else float(timeout_sec), msg)
+        await deps.sleep(poll_sec)
+        dev = await get_device_checked(deps, did)
+        if not dev.get("connected"):
+            offline_sec += poll_sec

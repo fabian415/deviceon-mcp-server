@@ -138,6 +138,22 @@ class FakeDeviceOn:
         self.ota_installable: dict[int, list[str]] = {1: [AGENT_ID]}   # gid -> agent ids offered
         self.ota_known_types = {"WISEAgent", "BIOS", "OSImage"}
         self.ota_schedules: list[dict] = []
+        # Live newPackageCnt per agent id (otadevicemanager/group/{gid}/devices); may disagree with
+        # the cached upgradeapp flag, which the fake always reports as False.
+        self.ota_new_pkg_cnt: dict[str, int] = {}
+        self.ota_group_devices_status = 200
+        # packagecontrol/device/packages/install items per agent id (PackageToDeviceInfo)
+        self.ota_device_packages: dict[str, list[dict]] = {}
+        self.ota_device_packages_status = 200
+        # POST upgradecontrol/upgrader: bodies received, and a forced errorCode (None = compute like the server)
+        self.ota_installs: list[dict] = []
+        self.ota_install_result: str | None = None
+        self.ota_install_paths: list[str] = []
+        # App Store: installable apps per agent id (PackageAppBrickInfo), storages and versions per groupType
+        self.ota_apps: dict[str, list[dict]] = {}
+        self.ota_app_storages: dict[str, list[dict]] = {}
+        self.ota_app_versions: dict[tuple[int, str], list[dict]] = {}
+        self.ota_agent_pkg = {"stgId": 1, "pkgVersion": "1.5.3", "pkgName": "WISEAgent-v1.5.3-abc.zip"}
         self.ota_requests: list[tuple[str, dict, str | None]] = []   # (path, query, Timeout header)
 
     # -- simulated signal -----------------------------------------------
@@ -197,7 +213,7 @@ class FakeDeviceOn:
             if dev["did"] == DID:
                 self.wolmode, self.wolrepeater = dev["wolmode"], dev["wolrepeater"]
             return httpx.Response(200, json={"result": True})
-        if req.method == "GET" and path.startswith("/rmm/v1/devices/"):
+        if req.method == "GET" and path.startswith("/rmm/v1/devices/") and "/upgrade-info/" not in path:
             return httpx.Response(404, json={"errorCode": 1})
         if req.method == "GET" and path == f"/rmm/v1/data/devices/{DID}/histdata":
             return self._histdata(q)
@@ -323,6 +339,27 @@ class FakeDeviceOn:
         self.add_event(ts, severity, "OTA", subtype, msg)
 
     def _ota(self, req: httpx.Request, m: str, path: str, q: dict) -> httpx.Response | None:
+        if (m == "POST" and path in ("/rmm/upgradecontrol/upgrader", "/rmm/upgradecontrol/devgroup/upgrader")) \
+                or (m == "DELETE" and path == "/rmm/upgradecontrol/upgrader"):
+            body = json.loads(req.content or b"{}")
+            # checkUpgraderInputArgument: exactly one of pkgName / (groupType + version)
+            if m == "POST" and bool(body.get("pkgName")) == bool(body.get("groupType") and body.get("version")):
+                return httpx.Response(400, json={"error": "Invalid argument"})
+            self.ota_installs.append(body)
+            self.ota_install_paths.append(path if m == "POST" else f"DELETE {path}")
+            # Like UpgradeControllerExt.UpgradeUnifyOprt: offline / protected / locked are refused per device.
+            code = self.ota_install_result or (
+                "DEVICE_OFFLINE" if not self.is_connected() else
+                "DEVICE_LOCKED" if self.lock not in (None, "", "None") else "SUCCESS")
+            rows = [{"agentId": a, "name": "Line-B-AOI-03", "errorCode": code,
+                     "oprtRetMsg": "Success" if code == "SUCCESS" else code.replace("_", " ").title()}
+                    for a in body.get("agentIds", [])]
+            return httpx.Response(200, json={"total": len(rows), "e": rows})
+        mm = re.fullmatch(r"/rmm/v1/devices/upgrade-info/(.+)", path)
+        if m == "GET" and mm:
+            if mm.group(1) == AGENT_ID and self.ota_agent_update:
+                return httpx.Response(200, json=self.ota_agent_pkg)
+            return httpx.Response(200, json={})
         if m != "GET":
             return None
         coat = lambda items: httpx.Response(200, json={"total": len(items), "e": items})  # noqa: E731
@@ -359,6 +396,29 @@ class FakeDeviceOn:
             rows = [{"did": DID, "agentid": a, "name": "Line-B-AOI-03", "installable": True}
                     for a in self.ota_installable.get(gid, []) if self.is_connected()]
             return coat(rows)
+        mm = re.fullmatch(r"/rmm/otadevicemanager/group/(\d+)/devices", path)
+        if mm:
+            if self.ota_group_devices_status != 200:
+                return httpx.Response(self.ota_group_devices_status, json={"errorCode": 1100})
+            rows = [{"did": d["did"], "agentId": d["agentId"], "name": d["name"], "online": d["connected"],
+                     "version": d.get("version"), "inProcess": {"downloadCnt": 0, "deployCnt": 0},
+                     "software": {"available": 3, "total": 3}, "schedule": {"downloadCnt": 0, "deployCnt": 0},
+                     "packageCnt": 0, "newPackageCnt": self.ota_new_pkg_cnt.get(
+                         d["agentId"], sum(p["versionIsMax"] is False
+                                           for p in self.ota_device_packages.get(d["agentId"], [])))}
+                    for d in (self._device(), self._relay()) if int(mm.group(1)) == 1]
+            return httpx.Response(200, json={"total": len(rows), "startIndex": 0, "devices": rows})
+        if path == "/rmm/packagecontrol/device/packages/install":
+            if self.ota_device_packages_status != 200:
+                return httpx.Response(self.ota_device_packages_status, json={"error": "Forbidden"})
+            return coat(self.ota_device_packages.get(q.get("agentId"), []))
+        if path == "/rmm/packagecontrol/package/installable/brick":
+            return coat(self.ota_apps.get(q.get("agentId"), []))
+        if path == "/rmm/packagecontrol/package/latest/storageinfo":
+            return coat(self.ota_app_storages.get(q.get("groupType"), []))
+        mm = re.fullmatch(r"/rmm/packagecontrol/stg/(\d+)/version", path)
+        if mm:
+            return coat(self.ota_app_versions.get((int(mm.group(1)), q.get("groupType")), []))
         if path == "/rmm/schedulecontrol/somedevice/schedule":
             return coat(self.ota_schedules)
         return None

@@ -394,6 +394,90 @@ class DeviceOnClient:
         data = await self._request("GET", f"/otadevicemanager/group/{gid}/devices/caninstall", params=params)
         return self._coat(data)
 
+    async def ota_group_devices(self, gid: int, obtain_cnt: int = 200) -> list[dict]:
+        """GET /otadevicemanager/group/{gid}/devices (needs EditProcess): the Portal's App > My Devices list.
+
+        -> {"total", "startIndex", "devices": [{did, agentId, name, online, version,
+        inProcess {downloadCnt, deployCnt}, software {available, total}, schedule {downloadCnt, deployCnt},
+        packageCnt, newPackageCnt}]}. newPackageCnt (the red badge) is computed live per request for the
+        caller's account: installed software (agent included) with a newer version in the repository.
+        Deviceinfo.upgradeapp is instead a flag the Worker's storage scan refreshes now and then.
+        """
+        params = {"statusType": "ALL", "sortKey": "name", "sortType": "asc",
+                  "startIndex": 0, "obtainCnt": obtain_cnt}
+        data = await self._request("GET", f"/otadevicemanager/group/{gid}/devices", params=params)
+        return [d for d in (data or {}).get("devices") or [] if isinstance(d, dict)]
+
+    async def ota_device_packages(self, agent_id: str) -> list[dict]:
+        """GET /packagecontrol/device/packages/install: the device's installed software vs the repository.
+
+        Items (PackageToDeviceInfo, for the caller's account): pkgName = the NEWEST package's full name
+        (what an install takes), pkgType, pkgVersion = installed version, versionMaxNum, versionIsMax,
+        installedPkgName, title, category, icon (base64; dropped by callers). The Portal's newPackageCnt
+        badge is the count of items with versionIsMax false.
+        """
+        data = await self._request("GET", "/packagecontrol/device/packages/install", params={"agentId": agent_id})
+        return self._coat(data)
+
+    async def ota_agent_upgrade_info(self, agent_id: str) -> dict:
+        """GET /v1/devices/upgrade-info/{agentId} (needs GetDevice): the agent package the Portal's
+        'upgrade agent' button installs -> {"stgId", "pkgVersion", "pkgName"}, or {} when the device's
+        upgrade flag is false. That button sends pkgOwnerId 0."""
+        return await self._request("GET", f"/v1/devices/upgrade-info/{agent_id}") or {}
+
+    async def ota_install(self, agent_id: str, pkg_name: str, stg_id: int, pkg_owner_id: int) -> list[dict]:
+        """POST /upgradecontrol/upgrader: download + deploy one package on one device (as the Portal's
+        device page does). The server answers synchronously whether it ACCEPTED the job; the install
+        itself runs asynchronously on the agent.
+
+        -> [{"agentId", "name", "errorCode": EErrorCode name ("SUCCESS" = accepted), "oprtRetMsg"}].
+        Refusals come back here too, e.g. DEVICE_OFFLINE, DEVICE_LOCKED, DEVICE_PROTECTED.
+        """
+        body = {"agentIds": [agent_id], "pkgName": pkg_name, "stgId": stg_id, "pkgOwnerId": pkg_owner_id}
+        data = await self._request("POST", "/upgradecontrol/upgrader", json=body)
+        return self._coat(data)
+
+    async def ota_installable_apps(self, agent_id: str) -> list[dict]:
+        """GET /packagecontrol/package/installable/brick?agentId=: apps the device supports and has not
+        installed yet (the Portal's 'installable apps' tab), one per groupType.
+
+        Items (PackageAppBrickInfo): groupType, ownerId, kind (APP / CONTAINER / SOLUTION), title,
+        descriptionShort, icon (base64; dropped by callers), comId, comName.
+        """
+        data = await self._request("GET", "/packagecontrol/package/installable/brick", params={"agentId": agent_id})
+        return self._coat(data)
+
+    async def ota_app_latest_storages(self, group_type: str) -> list[dict]:
+        """GET /packagecontrol/package/latest/storageinfo?groupType=: storages holding the app's newest
+        version -> [{"stgId", "stgName"}] (the Portal preselects the first)."""
+        data = await self._request("GET", "/packagecontrol/package/latest/storageinfo",
+                                   params={"groupType": group_type})
+        return self._coat(data)
+
+    async def ota_app_versions(self, stg_id: int, group_type: str) -> list[dict]:
+        """GET /packagecontrol/stg/{stgId}/version?groupType=: versions of an app in one storage ->
+        [{"version", "platforms": [...], "signatures": [...], "description"?}]."""
+        data = await self._request("GET", f"/packagecontrol/stg/{stg_id}/version", params={"groupType": group_type})
+        return self._coat(data)
+
+    async def ota_install_app(self, agent_id: str, group_type: str, version: str, stg_id: int,
+                              pkg_owner_id: int) -> list[dict]:
+        """POST /upgradecontrol/devgroup/upgrader: install an app by groupType + version on one device, exactly as
+        the Portal's app page does ({agentIds:[one], gid:[], ..., filter:false}); the Worker picks the package
+        matching the device's platform. Same response as ota_install."""
+        body = {"agentIds": [agent_id], "gid": [], "groupType": group_type, "version": version,
+                "pkgOwnerId": pkg_owner_id, "stgId": stg_id, "filter": False}
+        data = await self._request("POST", "/upgradecontrol/devgroup/upgrader", json=body)
+        return self._coat(data)
+
+    async def ota_uninstall(self, agent_id: str, pkg_name: str, stg_id: int, pkg_owner_id: int) -> list[dict]:
+        """DELETE /upgradecontrol/upgrader: uninstall one installed package from one device, as the Portal's
+        'installed' tab does ({agentIds:[one], stgId: storageId, pkgOwnerId, pkgName: installedPkgName}).
+        Same response as ota_install; the uninstall then runs on the agent (UNINSTALLING ...)."""
+        body = {"agentIds": [agent_id], "stgId": stg_id, "pkgOwnerId": pkg_owner_id, "pkgName": pkg_name}
+        data = await self._request("DELETE", "/upgradecontrol/upgrader", json=body)
+        return self._coat(data)
+
     async def ota_device_schedules(self, agent_id: str) -> list[dict]:
         """GET /schedulecontrol/somedevice/schedule: OTA schedules that apply to one device (own and group ones)."""
         data = await self._request("GET", "/schedulecontrol/somedevice/schedule", params={"agentId": agent_id})

@@ -38,12 +38,18 @@ AI Agent (OpenClaw)  ──MCP──▶  DeviceOn MCP Server  ──REST /rmm/v1
 | rules | `request_set_alert_rule`（`sensor`: `cpu` / `memory` / `temperature` / `<plugin>:<sensorId>`；`above`／`below`） | 讀（只發 token） | `latestdata?sensorId=`（目前值）+ 讀現有規則 → 確認後 `POST /v1/rule-engines` |
 | rules | `request_delete_alert_rule` | 讀（只發 token） | 確認後 `DELETE /v1/rule-engines/{id}?agentId=`（只移除這台） |
 | remote | `request_run_command` | 讀（只發 token） | 確認後經遠端終端機（SYSTEM）或 Launch Remote Process（使用者） |
-| ota | `list_ota_candidates`（`kind`: `agent` / `app` / `image` / `any`；哪些裝置有更新可裝） | 讀 | `GET /v1/devicegroups/devices`（`upgrade`、`upgradeapp`、`upgradeimg`） |
+| ota | `list_ota_candidates`（`kind`: `agent` / `app` / `image` / `any`；哪些裝置有更新可裝） | 讀 | `GET /v1/devicegroups/devices`（`upgrade`、`upgradeapp`、`upgradeimg`）＋ `GET /otadevicemanager/group/{gid}/devices`（`newPackageCnt`）＋ `GET /packagecontrol/device/packages/install`（各套件版本） |
 | ota | `list_installable_devices`（指定套件，伺服器會提供給哪些裝置） | 讀 | `GET /otadevicemanager/group/{gid}/devices/caninstall` |
 | ota | `get_ota_status`（進行中的更新與進度、排程、鎖定、歷史） | 讀 | `/upgradecontrol/bydevice/install/status`、`/schedulecontrol/somedevice/schedule`、`/upgradecontrol/bydevice/summary`（失敗時改讀 OTA 事件） |
+| ota | `wait_for_ota_completion`（追蹤一個 OTA 工作直到結束，回報結果） | 讀 | 輪詢 `/upgradecontrol/bydevice/install/status` 與 `/upgradecontrol/bydevice/summary`，映像檔更新期間裝置離線也會繼續等 |
 | ota | `get_ota_batch_result`（一次 OTA 工作中各裝置的成功／失敗與原因統計） | 讀 | `GET /upgradecontrol/summary/detail` |
 | ota | `check_ota_readiness`（OTA 前的環境檢測，`ready`／`warn`／`blocked`） | 讀 | 上面的 OTA API + 保護狀態、`HDDMonitor`、`ProcessMonitor`、DeviceOn 事件 |
 | ota | `diagnose_ota_failure`（最近一次失敗的原因、證據、處理步驟） | 讀 | `bydevice/summary` → OTA 事件 → `bydevice/lastfailed/upgradestatus`，再依類別補讀磁碟、保護、斷線事件 |
+| ota | `list_installable_apps`（裝置尚未安裝、平台支援的 app，即 Portal 的「可安裝應用程式」） | 讀 | `/packagecontrol/package/installable/brick?agentId=` |
+| ota | `list_installed_apps`（DeviceOn 裝在裝置上的軟體，即 Portal 的「已安裝」：版本、可否更新、可否解除安裝） | 讀 | `/packagecontrol/device/packages/install?agentId=` |
+| ota_control | `request_ota_install`（單台裝置安裝 agent／app／映像檔更新，也用於失敗後重試） | 讀（只發 token） | 先跑 `check_ota_readiness`，`blocked` 就拒絕 → 確認後 `POST /upgradecontrol/upgrader` |
+| ota_control | `request_app_install`（單台裝置安裝尚未安裝的新 app，如 Portal 應用商店；一律人工確認） | 讀（只發 token） | 先跑 `check_ota_readiness`，`blocked` 就拒絕 → 確認後 `POST /upgradecontrol/devgroup/upgrader`（`groupType` + `version`） |
+| ota_control | `request_app_uninstall`（單台裝置解除安裝 DeviceOn 裝的 app；不含 agent；一律人工確認） | 讀（只發 token） | 只接受 `removable` 的已安裝軟體 → 確認後 `DELETE /upgradecontrol/upgrader` |
 | （自動） | `confirm_action` | **寫（破壞性）** | 執行任何 `request_*` 準備好的動作（包括 kill） |
 
 - `diagnose` 是**純唯讀**；所有會改變裝置的動作（包括 kill）都在 `control`／`remote`，一律經過 `confirm_action`。只開 `common,diagnose` 的部署不能 kill。
@@ -106,20 +112,26 @@ AI Agent (OpenClaw)  ──MCP──▶  DeviceOn MCP Server  ──REST /rmm/v1
 - **稽核記錄**：每次 kill 的申請、執行、中止都會寫進 `deviceon_mcp.audit` logger（輸出到 stderr）。DeviceOn 端也會留下 `SetKillPrc` 操作事件。
 - **所有會改變裝置的動作都是兩段式**：`request_*` 只做檢查，回傳摘要、警示和 token（工具標成 readOnly），`confirm_action` 才真的執行。檢查內容依工具而定：開關機比對裝置支援的動作和在線狀態；寫入資料拒絕唯讀或不存在的感測器並列出「目前值 → 新值」；保護／還原檢查軟體是否已安裝、啟用，遠端還原前確認遠端備份存在。
 - **LLM 自己寫的腳本（`remote` toolset）**：要同時設定 `DEVICEON_TOOLSETS` 含 `remote` **和** `DEVICEON_ALLOW_REMOTE_COMMAND=true` 才會開啟。摘要會附上完整腳本；拒絕 `-EncodedCommand`（看不出內容）；對刪除、格式化、關機、停服務、kill、改登錄檔、改帳號、下載、動態執行、改安全設定、提到受保護的 process 等寫法加上警示。腳本上限 2500 字元。
-- **YOLO 模式（`DEVICEON_AUTO_CONFIRM`，預設關閉）**：列出的動作（逗號分隔，或 `all`）在 `request_*` 就直接執行並回傳結果（`auto_confirmed: true`），不發 token、不用 `confirm_action`，適合反覆調整腳本的開發／測試情境。動作名稱：`run_command`、`kill_process`、`power`、`set_data`、`kvm`、`protection`、`recovery`、`wol_config`、`disable_autostart`、`set_alert_rule`、`delete_alert_rule`。
+- **YOLO 模式（`DEVICEON_AUTO_CONFIRM`，預設關閉）**：列出的動作（逗號分隔，或 `all`）在 `request_*` 就直接執行並回傳結果（`auto_confirmed: true`），不發 token、不用 `confirm_action`，適合反覆調整腳本的開發／測試情境。動作名稱：`run_command`、`kill_process`、`power`、`set_data`、`kvm`、`protection`、`recovery`、`wol_config`、`disable_autostart`、`set_alert_rule`、`delete_alert_rule`、`ota_install`（映像檔除外）。`app_install`、`app_uninstall` 註冊了但永遠不會自動執行。
   - 仍然有效的檢查：保護清單、PID 重用、拒絕 `-EncodedCommand`、腳本長度、在線狀態等 request 階段的檢查都照做；稽核記錄會多一行 `action auto-confirmed (YOLO)`。
   - **命中風險樣式的腳本仍然要確認**：`run_command` 在 YOLO 下只自動執行沒有風險警示的腳本（例如查詢類）；有刪除、停服務、kill 等警示的會照常回傳 token 和 `auto_confirm_skipped`。
   - 寫錯名稱或該動作所屬的 toolset 沒開，server 會拒絕啟動。開啟後對應的 `request_*` 工具會改標成 destructive，server instructions 也會告訴 Agent 不用先詢問。
   - 在 Claude Code，`request_*` 已在 `allow`，所以 YOLO 的動作完全不會跳出視窗；`confirm_action` 保留在 `ask`，只有被判定為風險的請求才會用到。建議只在個人環境用 `"DEVICEON_AUTO_CONFIRM": "run_command"`，不要寫進共用的 `.mcp.json`，也不要和 HTTP 模式一起用。
 - **防 prompt injection**：process 名稱、視窗標題、log、截圖、指令輸出都來自裝置，回傳時都標註為不可信資料；server 的 instructions 也要求 Agent 不要照著裝置資料裡的文字行動。
-- **權限**：使用 DeviceOn 帳號呼叫 API，沿用 DeviceOn 原本的角色和裝置群組權限。建議建立專用的服務帳號，只授予 `GetData`、`GetSensor`（`intermittent_report` 需要）、`GetProcess`、`EditProcess` 權限，以及目標裝置群組。要用 `request_configure_wol` 時另外需要 `EditDevice`；`rules` toolset 需要 `GetThreshold`、`AddThreshold`、`DeleteThreshold`；`list_device_events` 需要 `GetEvent`。`ota` toolset 需要 `GetDevice`、`GetEvent`、`GetData`；OTA 的 REST API 大多沒有權限檢查，只看帳號能看到哪些套件和裝置（見下一節）。
+- **權限**：使用 DeviceOn 帳號呼叫 API，沿用 DeviceOn 原本的角色和裝置群組權限。建議建立專用的服務帳號，只授予 `GetData`、`GetSensor`（`intermittent_report` 需要）、`GetProcess`、`EditProcess` 權限，以及目標裝置群組。要用 `request_configure_wol` 時另外需要 `EditDevice`；`rules` toolset 需要 `GetThreshold`、`AddThreshold`、`DeleteThreshold`；`list_device_events` 需要 `GetEvent`。`ota` toolset 需要 `GetDevice`、`GetEvent`、`GetData`，`list_ota_candidates` 的 Portal 數字另外要 `EditProcess`；`ota_control` 用的帳號要能看到要安裝的套件；OTA 的 REST API 大多沒有權限檢查，只看帳號能看到哪些套件和裝置（見下一節）。
 
 ### OTA 是怎麼運作的
 
-已讀過後端原始碼（`com.rest.ota`、OTALib `UpgradeControllerExt`、`DeviceUpgradeEventHandler`、`InformationsFromDB`，2026-12），**還沒有在實機上驗證**。`ota` toolset 全部唯讀，不會開始、排程或中止 OTA；重試要到 Portal 操作。
+已讀過後端原始碼（`com.rest.ota`、OTALib `UpgradeControllerExt`、`DeviceUpgradeEventHandler`、`InformationsFromDB`，2026-12），**還沒有在實機上驗證**。`ota` toolset 全部唯讀。要從 MCP 開始安裝，另外開 `ota_control`（見下方「從 MCP 安裝」）；排程、中止、移除和群組安裝都沒有開放，要到 Portal 操作。
 
 - OTA 的 API 路徑沒有 `/v1`（例如 `/rmm/upgradecontrol/...`），清單回應包成 `{"total", "e": [...]}`。狀態類 API 查不到資料時，伺服器會每 100 ms 重查一次，直到 `Timeout` header 指定的時間（預設 1000 ms），所以工具一律送 `Timeout: 0`。
 - **可以更新的裝置**：裝置清單 API 的每台裝置都有 `upgrade`（OTA 儲存庫有更新的 agent）、`upgradeapp`、`upgradeimg`（agent 已驗證可安裝的映像檔套件，含 `current_version` → `target_version`）。`GET /v1/devices/{did}` 沒有 `upgradeimg`，也沒有群組資訊，所以單台裝置的這些資料改從清單 API 依 agentId 篩選取得。
+- **`upgradeapp` 不可靠，以 Portal 紅色數字為準**：`upgradeapp` 由 Worker 的儲存庫掃描（`StorageScanner.checkDeviceHasNewApp`）定期更新，期間可能是舊值。Portal「App 應用管理 › 我的設備」的紅色數字則是 `GET /otadevicemanager/group/{gid}/devices` 的 `newPackageCnt`，每次請求時依目前帳號即時計算：已安裝的軟體中，儲存庫有新版本的數量，**包含 agent**。實機上曾發生 Portal 顯示 1、`upgradeapp` 卻是 false 的情況。所以 `list_ota_candidates` 也會讀這支 API，回傳 `updatable_packages`。
+  - **每個套件的明細**來自 `GET /packagecontrol/device/packages/install?agentId=`，也就是紅色數字背後的清單。每個套件有目前版本、最新版本，以及最新版套件的全名 `pkgName`（可以直接當 `pkg_name` 傳給 `check_ota_readiness`）。
+  - 有明細時，以明細為準：agent 套件算成 agent 更新，其他套件算成 app 更新。`check_ota_readiness` 和 `list_ota_candidates` 共用這套判斷，結果會一致。
+  - `list_ota_candidates` 只幫前 10 台裝置取明細，在線的優先；其餘裝置要用 `check_ota_readiness(did)` 看。
+  - 只有數量、沒有明細時，數量大於 0 且沒有 agent 更新，就算成 app 更新；有 agent 更新時，數量要大於 1 才算。
+  - 群組裝置那支 API 需要 `EditProcess` 權限。兩支都讀不到時，會退回只看旗標，並在 notes 註明。
 - **伺服器自己只擋四種情況**：離線、保護開啟（`enable`）、裝置鎖定（`lock` 不是 `"None"`）、裝置不存在。agent 開始執行時，會再檢查 OS／架構／tag；映像檔還會檢查硬體、基底版本和 A/B 分割。`check_ota_readiness` 補上沒人檢查的部分：
   - 剩餘空間：Windows 看 C:，其他系統看 4 GB 以上的磁碟區。少於 1 GB 為 block，少於 5 GB 為 warn。
   - 磁碟健康度：30% 以下時，映像檔為 block，其他套件為 warn。
@@ -140,6 +152,27 @@ AI Agent (OpenClaw)  ──MCP──▶  DeviceOn MCP Server  ──REST /rmm/v1
   - agent 端的錯誤碼（SUEC 2001 起、映像檔 3000 起、CURL 200001 起）超出陣列範圍，`lastfailed/upgradestatus` 直接回 500。
   - 工具的處理方式：回報的名稱在 Java 列舉中的順序位置，正好就是存進資料庫的數值，用它還原真正的錯誤碼（`fix_status_error`）。遇到 500 時改讀事件，並說明原因。
   - 後端修正方式：改成 `EErrorCode.valueOf(int)`，共 7 處。
+- **從 MCP 安裝（`ota_control`）**：開了 `ota_control` 會自動一起開 `ota`。流程是 `check_ota_readiness(did)` → `request_ota_install(did, pkg_name)` → 使用者同意 → `confirm_action` → `wait_for_ota_completion` 自動追到結束並回報結果（不用使用者再問進度）。
+  - **追蹤進度**：`wait_for_ota_completion` 每 15 秒查一次，過程中回報進度（下載／安裝百分比），工作結束就回傳成功或失敗；失敗會建議 `diagnose_ota_failure`。映像檔更新時裝置重啟離線，它會繼續等到裝置回來。預設最多等 30 分鐘（上限 60 分鐘），逾時就回傳目前進度，可再呼叫一次接著等。安裝在呼叫前 10 分鐘內已經結束的（app 更新可能 20 秒就裝完）也算。
+  - 送出的請求和 Portal 設備頁完全相同：`POST /upgradecontrol/upgrader`，內容是 `{agentIds: [一台], pkgName, stgId, pkgOwnerId}`。伺服器只回答是否受理（`errorCode` 為 `SUCCESS`），下載和部署接著在 agent 上非同步進行。
+  - **只接受這台裝置確實需要的更新**，打錯字或別的平台的套件都送不出去：
+    - 映像檔：只能是 `upgradeimg` 裡 agent 已驗證可安裝的套件。
+    - app／agent：只能是已安裝軟體的新版（`packagecontrol/device/packages/install`），或 `GET /v1/devices/upgrade-info/{agentId}` 給的 agent 套件，也就是 Portal「升級 Agent」按鈕用的那個，`pkgOwnerId` 為 0。
+    - 尚未安裝過的新 app 不能從這裡裝。
+  - **環境檢測是 `blocked` 時直接拒絕，不發 token**。`warn` 的項目會列在 warnings 讓使用者決定。
+  - **按下確認時會再檢查一次**：裝置是否在線、有沒有被鎖、是否已有 OTA 在跑。條件變了就不送出。
+  - **映像檔安裝一律要人工確認**：就算 `DEVICEON_AUTO_CONFIRM` 包含 `ota_install` 也一樣。環境檢測有 warn 時也要確認。
+  - **安裝新 app**：`list_installable_apps(did)` → `request_app_install(did, app[, version])` → 使用者同意 → `confirm_action` → `wait_for_ota_completion(did, pkg_name=<app>)`。做法和 Portal 應用商店相同：
+    - 只接受清單裡、這台還沒裝的 app（用 app id 或完整標題）。已安裝的會被擋下，並提示改用 `request_ota_install` 更新。
+    - 版本預設取最新，可指定；儲存庫取 `package/latest/storageinfo` 的第一個，和 Portal 預選相同。
+    - Solution 套件走另一支 API，不支援，請用 Portal。
+    - **一律人工確認**：`DEVICEON_AUTO_CONFIRM` 包含 `app_install` 也不會自動執行。版本沒有簽章或不是最新版會列在警告。
+  - **解除安裝**：`list_installed_apps(did)` → `request_app_uninstall(did, app)` → 使用者同意 → `confirm_action` → `wait_for_ota_completion`。做法和 Portal「已安裝」分頁的解除安裝按鈕相同：
+    - 只接受 DeviceOn 裝的、且 `removable` 為 true 的軟體（Portal 也是這樣才讓按鈕可按）。不是透過 DeviceOn 裝的程式不在清單裡。
+    - **DeviceOn agent 一律拒絕**，移除後裝置會失聯。
+    - 裝置離線、被鎖或已有 OTA 在跑時直接拒絕。
+    - **一律人工確認**：`DEVICEON_AUTO_CONFIRM` 包含 `app_uninstall` 也不會自動執行。
+  - **失敗後重試**：用同一個 `pkg_name` 再呼叫一次 `request_ota_install` 即可，因為舊版還在，套件仍會被列為可更新。`diagnose_ota_failure` 在 `ota_control` 開啟時會直接建議這麼做。
 - 錯誤碼表 [codes_data.py](src/deviceon_mcp/tools/ota/codes_data.py) 由 `EErrorCode.java` 產生，Java 端新增錯誤碼時要重新產生：`python scripts/gen_ota_codes.py ../OTALib/Modules/Include/src/com/advantech/ota/inc/EErrorCode.java`。
 - 下載前預檢查的結果（commit 4e81a202c，`DeployPreCheck_`）只存在 Worker 的記憶體裡，REST 讀不到。
 
@@ -203,7 +236,7 @@ src/deviceon_mcp/
     ├── control/        # capabilities、power、wake（WOL 代理）、autostart（停用排程／服務）、screenshot、data、kvm、protect
     ├── logs/           # eventlog.py（Windows 事件記錄）、events.py（DeviceOn 事件）、shutdown.py（關機原因分析）
     ├── rules/          # engine.py（門檻告警規則：列出、設定、刪除）
-    ├── ota/            # status.py（候選裝置、狀態、歷史）、checks.py（環境檢測、失敗診斷）、codes.py（錯誤碼分類、事件解析）、codes_data.py（產生的錯誤碼表）
+    ├── ota/            # status.py（候選裝置、狀態、歷史）、checks.py（環境檢測、失敗診斷）、install.py（ota_control：單台更新）、apps.py（已安裝／可安裝 app、新 app 安裝、解除安裝）、codes.py（錯誤碼分類、事件解析）、codes_data.py（產生的錯誤碼表）
     └── remote/         # command.py
 simulator/
 ├── windows/            # cpu_hog.exe（C#，build.bat 以內建 .NET Framework 4 編譯）
@@ -309,6 +342,11 @@ echo $env:DEVICEON_BASE_URL     # 應顯示剛才設定的網址
       "mcp__deviceon__fetch_device_log",
       "mcp__deviceon__list_device_events",
       "mcp__deviceon__request_power_action",
+      "mcp__deviceon__request_ota_install",
+      "mcp__deviceon__request_app_install",
+      "mcp__deviceon__list_installable_apps",
+      "mcp__deviceon__list_installed_apps",
+      "mcp__deviceon__request_app_uninstall",
       "mcp__deviceon__request_set_data",
       "mcp__deviceon__request_kvm_session",
       "mcp__deviceon__request_protection_action",
@@ -326,6 +364,7 @@ echo $env:DEVICEON_BASE_URL     # 應顯示剛才設定的網址
       "mcp__deviceon__list_ota_candidates",
       "mcp__deviceon__list_installable_devices",
       "mcp__deviceon__get_ota_status",
+      "mcp__deviceon__wait_for_ota_completion",
       "mcp__deviceon__get_ota_batch_result",
       "mcp__deviceon__check_ota_readiness",
       "mcp__deviceon__diagnose_ota_failure"
@@ -343,7 +382,7 @@ echo $env:DEVICEON_BASE_URL     # 應顯示剛才設定的網址
 - 讀取類工具自動放行，Demo 時不會一直跳出確認視窗。
 - `confirm_action` 一律詢問：就算 Agent 誤以為使用者已經同意，Claude Code 也會再跳出確認視窗。加上 server 端的 token 機制，總共有兩道關卡。
 - `request_*` 可以放行，因為它們只回傳摘要和 token，不會改變裝置。
-- 要開啟 control／logs／rules／ota／remote，在 `.mcp.json` 的 env 設 `"DEVICEON_TOOLSETS": "common,diagnose,control,logs,rules,ota"`；`remote` 另外要加 `"DEVICEON_ALLOW_REMOTE_COMMAND": "true"`。
+- 要開啟 control／logs／rules／ota／ota_control／remote，在 `.mcp.json` 的 env 設 `"DEVICEON_TOOLSETS": "common,diagnose,control,logs,rules,ota"`（要從 MCP 安裝 OTA 再加上 `ota_control`）；`remote` 另外要加 `"DEVICEON_ALLOW_REMOTE_COMMAND": "true"`。
 - `MCP_TOOL_TIMEOUT`（毫秒）：`capture_top_processes` 最長會執行 600 秒，設為 11 分鐘可以避免工具執行到一半被中斷。
 
 ### （選用）YOLO 模式：跳過確認

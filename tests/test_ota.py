@@ -1,4 +1,4 @@
-"""Tests of the read-only 'ota' toolset against the fake backend.
+"""Tests of the 'ota' (read-only) and 'ota_control' toolsets against the fake backend.
 
 Response shapes follow the backend source (com.rest.ota, OTALib InformationsFromDB,
 DeviceUpgradeEventHandler, DeviceGroupMgmt.getDeviceUpgradeImageData), read 2026-12.
@@ -8,8 +8,9 @@ import pytest
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 
+from deviceon_mcp import actions
 from deviceon_mcp.tools import register_toolsets
-from deviceon_mcp.tools.ota import checks, codes, status
+from deviceon_mcp.tools.ota import apps, checks, codes, install, status
 
 from fake_deviceon import AGENT_ID, DID
 
@@ -104,6 +105,64 @@ async def test_list_ota_candidates(deps, fake):
     assert (await status.list_ota_candidates(deps, kind="image"))["candidates"] == 1
     with pytest.raises(ToolError):
         await status.list_ota_candidates(deps, kind="bios")
+
+
+async def test_list_ota_candidates_uses_the_portal_live_package_count(deps, fake):
+    """Real-device case (2026-12-02): the Portal badge showed 1 app update while upgradeapp was false."""
+    fake.ota_new_pkg_cnt = {AGENT_ID: 1}
+    fake.ota_device_packages_status = 403   # only the count is readable: the estimate applies
+    r = await status.list_ota_candidates(deps, kind="app")
+    (d,) = r["devices"]
+    assert d["did"] == DID and d["app_update_available"] and d["updatable_packages"] == 1
+    assert any("updatable_packages" in n for n in r["notes"])
+    # With an agent update, a count of 1 may be just the agent: no app update is claimed.
+    fake.ota_agent_update = True
+    (d,) = (await status.list_ota_candidates(deps))["devices"]
+    assert d["agent_update_available"] and not d["app_update_available"]
+    fake.ota_new_pkg_cnt = {AGENT_ID: 2}
+    (d,) = (await status.list_ota_candidates(deps))["devices"]
+    assert d["app_update_available"] and d["updatable_packages"] == 2
+    # Without permission for that API, fall back to the flags and say so.
+    fake.ota_agent_update = False
+    fake.ota_group_devices_status = 403
+    r = await status.list_ota_candidates(deps, kind="app")
+    assert r["candidates"] == 0 and any("may be missed" in n for n in r["notes"])
+
+
+BBB_OLD = {"pkgName": "bbb(win,x64,x86)-v7.8.7-0123456789abcdef0123456789abcdef.zip", "pkgType": "bbb(win,x64,x86)",
+           "pkgVersion": "7.8.6", "versionMaxNum": "7.8.7", "versionIsMax": False, "title": "bbb",
+           "installedPkgName": "bbb(win,x64,x86)-v7.8.6-ddf29cd012db1d2e7956659d5c500030.zip", "icon": "data:...",
+           "storageId": 3, "pkgOwnerId": 2}
+AGENT_CUR = {"pkgName": "DeviceOnAgent(win,x64)-v2.0.37.0-aa.zip", "pkgType": "DeviceOnAgent(win,x64)",
+             "pkgVersion": "2.0.37.0", "versionMaxNum": "2.0.37.0", "versionIsMax": True, "title": "DeviceOn Agent"}
+
+
+async def test_candidates_and_readiness_agree_and_name_the_package(deps, fake):
+    """Real-device case (2026-12-02): readiness said app_update_available false while the candidates
+    list said true, and neither gave the package name to check."""
+    fake.ota_device_packages = {AGENT_ID: [BBB_OLD, AGENT_CUR]}
+    fake.ota_known_types.add("bbb(win,x64,x86)")
+    (d,) = (await status.list_ota_candidates(deps, kind="app"))["devices"]
+    assert d["app_update_available"] and d["updatable_packages"] == 1
+    (u,) = d["updates"]
+    assert u == {"title": "bbb", "pkg_type": "bbb(win,x64,x86)", "installed_version": "7.8.6",
+                 "latest_version": "7.8.7", "pkg_name": BBB_OLD["pkgName"], "is_agent": False}
+
+    r = await checks.check_ota_readiness(deps, DID)
+    assert r["available_updates"]["app_update_available"] is True
+    assert r["available_updates"]["updates"] == d["updates"] and "next" in r
+    r = await checks.check_ota_readiness(deps, DID, pkg_name=BBB_OLD["pkgName"])
+    assert r["package"]["upgrade"] == "bbb 7.8.6 -> 7.8.7"
+
+    # An outdated agent counts as an agent update, not an app update.
+    fake.ota_device_packages = {AGENT_ID: [{**AGENT_CUR, "pkgVersion": "2.0.25.0", "versionIsMax": False}]}
+    (d,) = (await status.list_ota_candidates(deps))["devices"]
+    assert d["agent_update_available"] and not d["app_update_available"]
+    assert (await status.list_ota_candidates(deps, kind="app"))["candidates"] == 0
+    # Everything current: no candidate, and readiness agrees.
+    fake.ota_device_packages = {AGENT_ID: [AGENT_CUR]}
+    assert (await status.list_ota_candidates(deps))["candidates"] == 0
+    assert (await checks.check_ota_readiness(deps, DID))["available_updates"]["app_update_available"] is False
 
 
 async def test_list_installable_devices(deps, fake):
@@ -292,7 +351,8 @@ async def test_diagnose_explains_backend_500_and_nothing_found(deps, fake):
 # ---- registration -------------------------------------------------------------------------
 
 OTA_TOOLS = {"list_ota_candidates", "list_installable_devices", "get_ota_status", "get_ota_batch_result",
-             "check_ota_readiness", "diagnose_ota_failure"}
+             "check_ota_readiness", "diagnose_ota_failure", "wait_for_ota_completion", "list_installable_apps",
+             "list_installed_apps"}
 
 
 async def test_ota_toolset_is_read_only(deps):
@@ -303,3 +363,349 @@ async def test_ota_toolset_is_read_only(deps):
     assert all(tools[n].annotations.readOnlyHint for n in OTA_TOOLS)
     out = await mcp.call_tool("check_ota_readiness", {"did": DID})
     assert out
+
+
+# ---- ota_control: request_ota_install -> confirm_action -------------------------------------
+
+async def _control(deps) -> FastMCP:
+    mcp = FastMCP("t")
+    register_toolsets(mcp, deps, ("ota_control",))
+    return mcp
+
+
+async def test_ota_control_implies_ota_and_adds_confirm(deps):
+    tools = {t.name: t for t in await (await _control(deps)).list_tools()}
+    assert set(tools) == OTA_TOOLS | {"list_devices", "request_ota_install", "request_app_install",
+                                      "request_app_uninstall", "confirm_action"}
+    assert tools["request_ota_install"].annotations.readOnlyHint      # step 1 changes nothing
+    assert tools["request_app_install"].annotations.readOnlyHint
+
+
+async def test_install_app_update_two_step(deps, fake):
+    await _control(deps)
+    _quiet(fake)
+    fake.disks = {"Disk C:": (60390, 30000)}
+    fake.ota_device_packages = {AGENT_ID: [BBB_OLD, AGENT_CUR]}
+    fake.ota_known_types.add("bbb(win,x64,x86)")
+    r = await install.request_ota_install(deps, DID, BBB_OLD["pkgName"], reason="user asked")
+    assert "confirm_token" in r and fake.ota_installs == []           # nothing sent yet
+    assert r["summary"]["kind"] == "app" and r["summary"]["update"] == "bbb 7.8.6 -> 7.8.7"
+    assert r["summary"]["readiness"] == "ready"
+    done = await actions.confirm_action(deps, r["confirm_token"])
+    assert done["status"] == "started" and "wait_for_ota_completion(did=" in done["next_step"]
+    assert fake.ota_installs == [{"agentIds": [AGENT_ID], "pkgName": BBB_OLD["pkgName"], "stgId": 3, "pkgOwnerId": 2}]
+    with pytest.raises(ToolError):                                    # single use
+        await actions.confirm_action(deps, r["confirm_token"])
+
+
+async def test_install_agent_from_upgrade_info_and_image(deps, fake):
+    await _control(deps)
+    fake.ota_agent_update = True
+    r = await install.request_ota_install(deps, DID, "WISEAgent-v1.5.3-abc.zip")
+    assert r["summary"]["kind"] == "agent" and r["summary"]["update"] == "DeviceOn agent 1.5.2 -> 1.5.3"
+    assert any("agent restarts" in w for w in r["warnings"])
+    await actions.confirm_action(deps, r["confirm_token"])
+    assert fake.ota_installs[-1] == {"agentIds": [AGENT_ID], "pkgName": "WISEAgent-v1.5.3-abc.zip",
+                                     "stgId": 1, "pkgOwnerId": 0}
+    fake.ota_agent_update = False
+    _image(fake)
+    r = await install.request_ota_install(deps, DID, IMG)
+    assert r["summary"]["kind"] == "image" and r["summary"]["update"] == "image 2.0.0 -> 2.1.0"
+    assert any("NEW OS IMAGE" in w for w in r["warnings"])
+    await actions.confirm_action(deps, r["confirm_token"])
+    assert fake.ota_installs[-1] == {"agentIds": [AGENT_ID], "pkgName": IMG, "stgId": 1, "pkgOwnerId": 1}
+
+
+async def test_install_refuses_unknown_package_and_blocked_device(deps, fake):
+    await _control(deps)
+    fake.ota_device_packages = {AGENT_ID: [BBB_OLD, AGENT_CUR]}
+    with pytest.raises(ToolError, match="not an update this device can install.*bbb"):
+        await install.request_ota_install(deps, DID, "evil-v6.6.6-x.zip")
+    with pytest.raises(ToolError, match="already installed"):
+        await install.request_ota_install(deps, DID, AGENT_CUR["pkgName"])
+    fake.ota_known_types.add("bbb(win,x64,x86)")
+    fake.ota_install_status = [{"pkgName": "x", "statusCode": "DOWNLOADING", "percent": 40}]
+    with pytest.raises(ToolError, match="readiness check is blocked.*running_ota"):
+        await install.request_ota_install(deps, DID, BBB_OLD["pkgName"])
+    fake.connected = False
+    with pytest.raises(ToolError, match="offline"):
+        await install.request_ota_install(deps, DID, BBB_OLD["pkgName"])
+    assert fake.ota_installs == []
+
+
+async def test_install_rechecks_at_confirm_and_reports_rejection(deps, fake):
+    await _control(deps)
+    fake.ota_device_packages = {AGENT_ID: [BBB_OLD]}
+    fake.ota_known_types.add("bbb(win,x64,x86)")
+    r = await install.request_ota_install(deps, DID, BBB_OLD["pkgName"])
+    fake.lock = "OTA: Device is upgrading package..."                 # someone started a job meanwhile
+    with pytest.raises(ToolError, match="locked"):
+        await actions.confirm_action(deps, r["confirm_token"])
+    assert fake.ota_installs == []
+    fake.lock = "None"
+    r = await install.request_ota_install(deps, DID, BBB_OLD["pkgName"])
+    fake.ota_install_result = "DEVICE_PROTECTED"
+    done = await actions.confirm_action(deps, r["confirm_token"])
+    assert done["status"] == "rejected" and done["error"]["name"] == "DEVICE_PROTECTED"
+    assert done["category"] == "precondition" and done["remediation"]
+
+
+async def test_install_auto_confirm_never_applies_to_images(fake):
+    from deviceon_mcp.client import DeviceOnClient
+    from deviceon_mcp.confirm_store import ConfirmStore
+    from deviceon_mcp.deps import Deps
+    from conftest import make_settings
+    settings = make_settings(auto_confirm=frozenset({"ota_install"}))
+    client = DeviceOnClient(settings, transport=fake.transport())
+    d = Deps(settings=settings, client=client, confirm=ConfirmStore(300), sleep=fake.sleep, now_ms=fake.now_ms)
+    try:
+        await _control(d)
+        _quiet(fake)
+        fake.disks = {"Disk C:": (60390, 30000)}
+        fake.ota_device_packages = {AGENT_ID: [BBB_OLD]}
+        fake.ota_known_types.add("bbb(win,x64,x86)")
+        r = await install.request_ota_install(d, DID, BBB_OLD["pkgName"])
+        assert r["auto_confirmed"] and r["status"] == "started"       # ready app update: runs directly
+        _image(fake)
+        r = await install.request_ota_install(d, DID, IMG)
+        assert "confirm_token" in r and "auto_confirm_skipped" in r   # image: always asks
+        assert len(fake.ota_installs) == 1
+    finally:
+        await client.aclose()
+
+
+async def test_diagnose_suggests_retry_tool_when_enabled(deps, fake):
+    await _control(deps)
+    _job(fake, fake.now - 2 * 60 * MIN, "DEPLOY_FAILED", DEPLOY_FAIL_MSG)
+    r = await checks.diagnose_ota_failure(deps, DID)
+    assert any("request_ota_install" in s for s in r["next_steps"])
+
+
+def _scripted(deps, fake, script):
+    """Each poll (deps.sleep) applies the next state change to the fake."""
+    steps = iter(script)
+
+    async def sleep(sec):
+        await fake.sleep(sec)
+        nxt = next(steps, None)
+        if nxt:
+            nxt(fake)
+    deps.sleep = sleep
+
+
+def _run(status_code, pct, pkg=PKG):
+    return {"pkgName": pkg, "statusCode": status_code, "percent": pct, "ts": 0, "action": "UPGRADE"}
+
+
+async def test_wait_for_ota_follows_job_to_success(deps, fake):
+    fake.ota_install_status = [_run("DOWNLOADING", 13)]
+    msgs = []
+
+    async def progress(done, total, msg):
+        msgs.append(msg)
+
+    def finish(f):
+        f.ota_install_status = []
+        _job(f, f.now, "SUCCESS", duration=22_000)
+
+    _scripted(deps, fake, [lambda f: f.ota_install_status.__setitem__(0, _run("DEPLOYING", 80)), finish])
+    r = await status.wait_for_ota_completion(deps, DID, PKG, poll_sec=10, progress=progress)
+    assert r["finished"] and r["result"] == "success" and r["next_step"] == "Done."
+    assert [s["status"] for s in r["steps"]] == ["DOWNLOADING", "DEPLOYING"]
+    assert r["waited_sec"] == 20 and "DOWNLOADING 13%" in msgs[0]
+
+
+async def test_wait_for_ota_job_already_done_and_failure(deps, fake):
+    # Finished before the wait started (fast app install): reported at once.
+    _job(fake, fake.now - 2 * MIN, "SUCCESS")
+    r = await status.wait_for_ota_completion(deps, DID, PKG)
+    assert r["result"] == "success" and r["waited_sec"] == 0
+    # A failure points at the diagnosis.
+    fake.ota_jobs = []
+    _job(fake, fake.now - MIN, "DEPLOY_FAILED", DEPLOY_FAIL_MSG)
+    r = await status.wait_for_ota_completion(deps, DID, PKG)
+    assert r["result"] == "failed" and "diagnose_ota_failure" in r["next_step"]
+    assert r["job"]["error"]
+
+
+async def test_wait_for_ota_survives_image_restart_and_times_out(deps, fake):
+    fake.ota_install_status = [_run("DEPLOYING", 50, IMG)]
+
+    def go_offline(f):
+        f.ota_install_status = []
+        f.connected = False
+
+    def back(f):
+        f.connected = True
+        _job(f, f.now, "SUCCESS", pkg=IMG)
+
+    # Offline far longer than the result grace period: still waiting, not "no result".
+    _scripted(deps, fake, [go_offline] + [None] * 20 + [back])
+    r = await status.wait_for_ota_completion(deps, DID, IMG, poll_sec=15)
+    assert r["result"] == "success" and r["device"]["online"] and r["offline_sec"] >= 300
+
+    fake.ota_install_status = [_run("DOWNLOADING", 5)]
+    _scripted(deps, fake, [])
+    r = await status.wait_for_ota_completion(deps, DID, PKG, timeout_sec=60, poll_sec=30)
+    assert r["result"] == "timeout" and not r["finished"] and r["last_progress"]["percent"] == 5
+
+
+async def test_wait_for_ota_nothing_to_follow(deps, fake):
+    r = await status.wait_for_ota_completion(deps, DID, PKG, poll_sec=30)
+    assert r["result"] == "not_found" and not r["finished"]
+
+
+# ---- new app installs: list_installable_apps -> request_app_install -> confirm_action ---------
+
+def _app_store(fake):
+    fake.ota_apps = {AGENT_ID: [
+        {"groupType": "7zip", "ownerId": 5, "kind": "APP", "title": "7-Zip", "descriptionShort": "File archiver",
+         "comName": "Igor Pavlov", "icon": "iVBOR..."},
+        {"groupType": "HDDPMQ", "ownerId": 1, "kind": "APP", "title": "HDD PMQ", "comName": "Advantech"},
+        {"groupType": "factorySoln", "ownerId": 1, "kind": "SOLUTION", "title": "Factory Solution"}]}
+    fake.ota_app_storages = {"7zip": [{"stgId": 4, "stgName": "AZURE"}]}
+    fake.ota_app_versions = {(4, "7zip"): [
+        {"version": "9.20", "platforms": ["win"], "signatures": [True]},
+        {"version": "23.01", "platforms": ["win"], "signatures": [True]},
+        {"version": "19.00", "platforms": ["win"], "signatures": [False]}]}
+
+
+async def test_list_installable_apps(deps, fake):
+    _app_store(fake)
+    r = await apps.list_installable_apps(deps, DID)
+    assert [a["app"] for a in r["apps"]] == ["7zip", "factorySoln", "HDDPMQ"]
+    assert "icon" not in r["apps"][0] and r["apps"][1]["install"].startswith("Portal only")
+    assert any("ota_control" in n for n in r["notes"])           # install tool not enabled here
+    r = await apps.list_installable_apps(deps, DID, filter="zip")
+    assert [a["title"] for a in r["apps"]] == ["7-Zip"]
+
+
+async def test_app_install_two_step_newest_version(deps, fake):
+    await _control(deps)
+    _quiet(fake)
+    fake.disks = {"Disk C:": (60390, 30000)}
+    _app_store(fake)
+    r = await apps.request_app_install(deps, DID, "7-Zip", reason="user asked")
+    assert "confirm_token" in r and fake.ota_installs == []
+    assert r["summary"]["install"] == "NEW: 7-Zip 23.01" and r["summary"]["storage"] == "AZURE"
+    assert r["warnings"][0].startswith("INSTALLS NEW SOFTWARE")
+    done = await actions.confirm_action(deps, r["confirm_token"])
+    assert done["status"] == "started" and "pkg_name='7zip'" in done["next_step"]
+    assert fake.ota_install_paths == ["/rmm/upgradecontrol/devgroup/upgrader"]
+    assert fake.ota_installs == [{"agentIds": [AGENT_ID], "gid": [], "groupType": "7zip", "version": "23.01",
+                                  "pkgOwnerId": 5, "stgId": 4, "filter": False}]
+
+
+async def test_app_install_refusals(deps, fake):
+    await _control(deps)
+    _quiet(fake)
+    fake.disks = {"Disk C:": (60390, 30000)}
+    _app_store(fake)
+    with pytest.raises(ToolError, match="not an app this device can install.*7zip"):
+        await apps.request_app_install(deps, DID, "notepad++")
+    fake.ota_device_packages = {AGENT_ID: [BBB_OLD]}
+    with pytest.raises(ToolError, match="already installed.*request_ota_install"):
+        await apps.request_app_install(deps, DID, "bbb")
+    with pytest.raises(ToolError, match="SOLUTION package; install it from the Portal"):
+        await apps.request_app_install(deps, DID, "factorySoln")
+    with pytest.raises(ToolError, match="version 1.0 .*not found. Available: 23.01, 19.00, 9.20"):
+        await apps.request_app_install(deps, DID, "7zip", version="1.0")
+    r = await apps.request_app_install(deps, DID, "7zip", version="19.00")
+    assert any("no package signature" in w for w in r["warnings"])
+    assert any("not the newest" in w for w in r["warnings"])
+    fake.connected = False
+    with pytest.raises(ToolError):
+        await apps.request_app_install(deps, DID, "7zip")
+    assert fake.ota_installs == []
+
+
+async def test_app_install_never_auto_confirmed(fake):
+    from deviceon_mcp.client import DeviceOnClient
+    from deviceon_mcp.confirm_store import ConfirmStore
+    from deviceon_mcp.deps import Deps
+    from conftest import make_settings
+    settings = make_settings(auto_confirm=frozenset({"ota_install", "app_install"}))
+    client = DeviceOnClient(settings, transport=fake.transport())
+    d = Deps(settings=settings, client=client, confirm=ConfirmStore(300), sleep=fake.sleep, now_ms=fake.now_ms)
+    try:
+        await _control(d)
+        _quiet(fake)
+        fake.disks = {"Disk C:": (60390, 30000)}
+        _app_store(fake)
+        r = await apps.request_app_install(d, DID, "7zip")
+        assert "confirm_token" in r and fake.ota_installs == []
+    finally:
+        await client.aclose()
+
+
+async def test_wait_matches_new_app_by_type(deps, fake):
+    fake.ota_install_status = [{"pkgName": "7zip(win,x64)-23.01.zip", "pkgType": "7zip(win,x64)",
+                                "statusCode": "DOWNLOADING", "percent": 40, "ts": 0}]
+
+    def finish(f):
+        f.ota_install_status = []
+        _job(f, f.now, "SUCCESS", pkg="7zip(win,x64)-23.01.zip")
+
+    _scripted(deps, fake, [finish])
+    r = await status.wait_for_ota_completion(deps, DID, "7zip", poll_sec=10)
+    assert r["result"] == "success" and r["steps"][0]["status"] == "DOWNLOADING"
+
+
+# ---- uninstall: list_installed_apps -> request_app_uninstall -> confirm_action ----------------
+
+async def test_list_installed_apps(deps, fake):
+    fake.ota_device_packages = {AGENT_ID: [{**BBB_OLD, "removable": True}, {**AGENT_CUR, "removable": True}]}
+    r = await apps.list_installed_apps(deps, DID)
+    bbb, agent = r["apps"][0], r["apps"][1]
+    assert bbb["title"] == "bbb" and bbb["removable"] and bbb["update_available"]
+    assert agent["is_agent"] and not agent["removable"]              # never offered for removal
+
+
+async def test_app_uninstall_two_step(deps, fake):
+    await _control(deps)
+    fake.ota_device_packages = {AGENT_ID: [{**BBB_OLD, "removable": True}]}
+    r = await apps.request_app_uninstall(deps, DID, "bbb", reason="test package")
+    assert "confirm_token" in r and fake.ota_installs == []
+    assert r["summary"]["uninstall"] == "bbb 7.8.6" and r["warnings"][0].startswith("REMOVES bbb")
+    done = await actions.confirm_action(deps, r["confirm_token"])
+    assert done["status"] == "started" and "wait_for_ota_completion(did=" in done["next_step"]
+    assert fake.ota_install_paths == ["DELETE /rmm/upgradecontrol/upgrader"]
+    assert fake.ota_installs == [{"agentIds": [AGENT_ID], "stgId": 3, "pkgOwnerId": 2,
+                                  "pkgName": BBB_OLD["installedPkgName"]}]
+
+
+async def test_app_uninstall_refusals(deps, fake):
+    await _control(deps)
+    fake.ota_device_packages = {AGENT_ID: [BBB_OLD, {**AGENT_CUR, "removable": True}]}
+    with pytest.raises(ToolError, match="not installed through DeviceOn.*bbb"):
+        await apps.request_app_uninstall(deps, DID, "7zip")
+    with pytest.raises(ToolError, match="not removable"):
+        await apps.request_app_uninstall(deps, DID, "bbb")
+    with pytest.raises(ToolError, match="agent cannot be uninstalled"):
+        await apps.request_app_uninstall(deps, DID, "DeviceOn Agent")
+    fake.ota_device_packages = {AGENT_ID: [{**BBB_OLD, "removable": True}]}
+    fake.lock = "OTA: Device is upgrading package..."
+    with pytest.raises(ToolError, match="locked"):
+        await apps.request_app_uninstall(deps, DID, "bbb")
+    fake.lock = "None"
+    fake.connected = False
+    with pytest.raises(ToolError):
+        await apps.request_app_uninstall(deps, DID, "bbb")
+    assert fake.ota_installs == []
+
+
+async def test_app_uninstall_never_auto_confirmed(fake):
+    from deviceon_mcp.client import DeviceOnClient
+    from deviceon_mcp.confirm_store import ConfirmStore
+    from deviceon_mcp.deps import Deps
+    from conftest import make_settings
+    settings = make_settings(auto_confirm=frozenset({"app_uninstall"}))
+    client = DeviceOnClient(settings, transport=fake.transport())
+    d = Deps(settings=settings, client=client, confirm=ConfirmStore(300), sleep=fake.sleep, now_ms=fake.now_ms)
+    try:
+        await _control(d)
+        fake.ota_device_packages = {AGENT_ID: [{**BBB_OLD, "removable": True}]}
+        r = await apps.request_app_uninstall(d, DID, "bbb")
+        assert "confirm_token" in r and fake.ota_installs == []
+    finally:
+        await client.aclose()
