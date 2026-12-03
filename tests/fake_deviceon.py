@@ -154,6 +154,7 @@ class FakeDeviceOn:
         self.ota_app_storages: dict[str, list[dict]] = {}
         self.ota_app_versions: dict[tuple[int, str], list[dict]] = {}
         self.ota_agent_pkg = {"stgId": 1, "pkgVersion": "1.5.3", "pkgName": "WISEAgent-v1.5.3-abc.zip"}
+        self.ota_image_pkgs: list[dict] = []       # packagecontrol/image/packages rows (PackageMetadataInfo)
         self.ota_requests: list[tuple[str, dict, str | None]] = []   # (path, query, Timeout header)
 
     # -- simulated signal -----------------------------------------------
@@ -412,6 +413,11 @@ class FakeDeviceOn:
             if self.ota_device_packages_status != 200:
                 return httpx.Response(self.ota_device_packages_status, json={"error": "Forbidden"})
             return coat(self.ota_device_packages.get(q.get("agentId"), []))
+        if path == "/rmm/packagecontrol/image/packages":
+            key = q.get("searchKey", "")
+            rows = [p for p in self.ota_image_pkgs if key in p["pkgName"]]
+            start, cnt = int(q.get("startIndex", 0)), int(q.get("obtainCnt", 30))
+            return httpx.Response(200, json={"e": rows[start:start + cnt], "totalCnt": len(rows), "startIndex": start})
         if path == "/rmm/packagecontrol/package/installable/brick":
             return coat(self.ota_apps.get(q.get("agentId"), []))
         if path == "/rmm/packagecontrol/package/latest/storageinfo":

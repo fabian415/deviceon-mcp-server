@@ -47,6 +47,7 @@ AI Agent (OpenClaw)  ──MCP──▶  DeviceOn MCP Server  ──REST /rmm/v1
 | ota | `diagnose_ota_failure`（最近一次失敗的原因、證據、處理步驟） | 讀 | `bydevice/summary` → OTA 事件 → `bydevice/lastfailed/upgradestatus`，再依類別補讀磁碟、保護、斷線事件 |
 | ota | `list_installable_apps`（裝置尚未安裝、平台支援的 app，即 Portal 的「可安裝應用程式」） | 讀 | `/packagecontrol/package/installable/brick?agentId=` |
 | ota | `list_installed_apps`（DeviceOn 裝在裝置上的軟體，即 Portal 的「已安裝」：版本、可否更新、可否解除安裝） | 讀 | `/packagecontrol/device/packages/install?agentId=` |
+| ota | `list_os_image_packages`（OTA 儲存庫裡已上傳的 OS 映像檔套件，即 Portal 的「OS Upgrade Packages」：版本、平台、升級路徑、儲存區、上傳日期） | 讀 | `GET /packagecontrol/image/packages`（不帶 `stgId` = 所有儲存區） |
 | ota_control | `request_ota_install`（單台裝置安裝 agent／app／映像檔更新，也用於失敗後重試） | 讀（只發 token） | 先跑 `check_ota_readiness`，`blocked` 就拒絕 → 確認後 `POST /upgradecontrol/upgrader` |
 | ota_control | `request_app_install`（單台裝置安裝尚未安裝的新 app，如 Portal 應用商店；一律人工確認） | 讀（只發 token） | 先跑 `check_ota_readiness`，`blocked` 就拒絕 → 確認後 `POST /upgradecontrol/devgroup/upgrader`（`groupType` + `version`） |
 | ota_control | `request_app_uninstall`（單台裝置解除安裝 DeviceOn 裝的 app；不含 agent；一律人工確認） | 讀（只發 token） | 只接受 `removable` 的已安裝軟體 → 確認後 `DELETE /upgradecontrol/upgrader` |
@@ -289,6 +290,13 @@ setx DEVICEON_PASSWORD "2022AdvP@ssw0rd"
 setx DEVICEON_MCP_PYTHON "E:/workspace/DeviceOn/Backend/mcp-server/.venv/Scripts/python.exe"
 ```
 
+```powershell
+setx DEVICEON_BASE_URL "http://172.22.12.91:8080/rmm"
+setx DEVICEON_USERNAME "ota@advantech.com.tw"
+setx DEVICEON_PASSWORD "1qaz@WSX"
+# 選用：venv 不在預設路徑 E:/workspace/DeviceOn/Backend/mcp-server 時才需要
+setx DEVICEON_MCP_PYTHON "E:/workspace/DeviceOn/Backend/mcp-server/.venv/Scripts/python.exe"
+```
 **步驟 2：完全關閉並重新開啟 VS Code**（或終端機）。`setx` 只對之後新啟動的程式生效，Claude Code 是在啟動時展開 `${VAR}` 的。開一個新的 PowerShell 確認：
 
 ```powershell
@@ -346,6 +354,7 @@ echo $env:DEVICEON_BASE_URL     # 應顯示剛才設定的網址
       "mcp__deviceon__request_app_install",
       "mcp__deviceon__list_installable_apps",
       "mcp__deviceon__list_installed_apps",
+      "mcp__deviceon__list_os_image_packages",
       "mcp__deviceon__request_app_uninstall",
       "mcp__deviceon__request_set_data",
       "mcp__deviceon__request_kvm_session",

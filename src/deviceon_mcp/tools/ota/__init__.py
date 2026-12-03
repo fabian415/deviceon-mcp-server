@@ -17,7 +17,7 @@ from pydantic import Field
 
 from ...actions import register_action, request_annotations
 from ...deps import Deps
-from . import apps, checks, install, status
+from . import apps, checks, images, install, status
 
 Did = Annotated[int, Field(description="Device id (did) from list_devices")]
 PkgName = Annotated[str | None, Field(description="Full OTA package name, e.g. as list_ota_candidates shows it "
@@ -80,6 +80,19 @@ def register(mcp: FastMCP, deps: Deps) -> None:
         and latest version, whether an update exists and whether it can be uninstalled remotely. Read-only.
         """
         return await apps.list_installed_apps(deps, did, filter)
+
+    @mcp.tool(annotations=_ro("List OS image packages"))
+    async def list_os_image_packages(
+        filter: Annotated[str | None, Field(description="Only packages whose name contains this text")] = None,
+        platform: Annotated[str | None, Field(description="Only this image platform, e.g. 'jetson', 'rockchip'")] = None,
+        limit: Annotated[int, Field(description="Max packages to return (1-200)")] = 50,
+    ) -> dict:
+        """OS image (OS upgrade) packages uploaded to the OTA repository, across all storages: title, package
+        name, version, platform, upgrade path (base -> target version, e.g. L4T with JetPack alias), storage,
+        upload date. The server-side list, the same as the Portal's 'OS Upgrade Packages' page; which devices
+        accept a package is in list_ota_candidates(kind='image'). Read-only.
+        """
+        return await images.list_os_image_packages(deps, filter, platform, limit)
 
     @mcp.tool(annotations=_ro("Get OTA status"))
     async def get_ota_status(

@@ -262,7 +262,7 @@ async def execute_config(deps: Deps, params: dict) -> dict:
 
 async def wait_for_device_online(deps: Deps, did: int, timeout_sec: int = WORKER_RETRY_SEC, poll_sec: int = 15,
                                  progress=None) -> dict:
-    timeout_sec = max(15, min(timeout_sec, 1800))
+    timeout_sec = max(15, min(timeout_sec, 3600))
     poll_sec = max(5, min(poll_sec, 60))
     start = deps.now_ms()
     dev = await get_device_checked(deps, did)

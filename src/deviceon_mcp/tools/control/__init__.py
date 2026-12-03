@@ -188,7 +188,8 @@ def register(mcp: FastMCP, deps: Deps) -> None:
     async def wait_for_device_online(
         did: Did,
         ctx: Context,
-        timeout_sec: Annotated[int, Field(description="Max wait (15-1800). DeviceOn resends Wake-on-LAN for 600 s.")] = 600,
+        timeout_sec: Annotated[int, Field(description="Max wait (15-3600). DeviceOn resends Wake-on-LAN for 600 s. "
+                                                    "After an OS image update use 3600: the first boot can take up to an hour.")] = 600,
         poll_sec: Annotated[int, Field(description="Seconds between checks (5-60)")] = 15,
     ) -> dict:
         """Wait until a device reconnects to DeviceOn, e.g. after request_power_action(start) or a restart.

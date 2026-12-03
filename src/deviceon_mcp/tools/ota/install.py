@@ -168,7 +168,7 @@ async def execute(deps: Deps, params: dict) -> dict:
         raise ToolError(f"the server refused the OTA request: {ex}") from ex
     kind = params["kind"]
     nxt = ("The server accepted the job; the agent now downloads and installs it"
-           + ("; the device will restart and be offline for a while." if kind == "image"
+           + ("; the device will restart and can stay offline for up to an hour (first boot of the new image)." if kind == "image"
               else "." if kind == "app" else "; the agent restarts at the end.")
            + f" Now call wait_for_ota_completion(did={params['did']}, pkg_name='{params['pkg_name']}') "
              "to follow it to the end and report the result; do not ask the user to check back.")

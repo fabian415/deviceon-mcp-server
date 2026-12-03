@@ -561,7 +561,8 @@ async def wait_for_ota_completion(deps: Deps, did: int, pkg_name: str | None = N
             if job and job.get("result") != "no_result_yet":
                 ok = job.get("result") in ("success", "already_installed")
                 nxt = ("Done." if ok and dev.get("connected") else
-                       "Installed; the device is still offline (restarting?). wait_for_device_online(did) if needed."
+                       "Installed; the device is still offline (restarting?). Call wait_for_device_online(did, "
+                       "timeout_sec=3600): after an OS image update the first boot can take up to an hour."
                        if ok else "Call diagnose_ota_failure(did) for the cause and the fix.")
                 return report(job["result"], finished=True, job=job, next_step=nxt)
             if waited - idle_since >= RESULT_GRACE_SEC and dev.get("connected"):

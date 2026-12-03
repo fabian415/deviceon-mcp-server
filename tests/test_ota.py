@@ -10,7 +10,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 
 from deviceon_mcp import actions
 from deviceon_mcp.tools import register_toolsets
-from deviceon_mcp.tools.ota import apps, checks, codes, install, status
+from deviceon_mcp.tools.ota import apps, checks, codes, images, install, status
 
 from fake_deviceon import AGENT_ID, DID
 
@@ -348,11 +348,46 @@ async def test_diagnose_explains_backend_500_and_nothing_found(deps, fake):
     assert r["found"] is False and any("backend bug" in n for n in r["notes"])
 
 
+# ---- OS image packages (repository) ---------------------------------------------------------
+
+def _img_pkg(i, platform="jetson", **kw):
+    return {"storageId": 6, "storageName": "Default_FTP", "pkgOwnerId": 1,
+            "pkgName": f"Img{i}({platform},nvidia)-v0.{i}.0-abc.zip", "pkgType": f"Img{i}({platform},nvidia)",
+            "pkgTag": f"{platform},nvidia", "pkgVersion": f"0.{i}.0", "timeStamp": 1764000000000 + i,
+            "pkgTitle": f"Image {i}", "pkgIcon": "data:image/png;base64,AAAA", "verified": True,
+            "imgPlatform": platform, "imgBaseVer": "36.3", "imgBaseAlias": "6.0",
+            "imgTargetVer": "36.4.3", "imgTargetAlias": "6.2", **kw}
+
+
+async def test_list_os_image_packages(deps, fake):
+    fake.ota_image_pkgs = [_img_pkg(1), _img_pkg(2, "rockchip", imgBaseAlias="", imgTargetAlias="",
+                                                 verified=False)]
+    r = await images.list_os_image_packages(deps)
+    assert r["total"] == 2
+    p = r["packages"][0]
+    assert p["pkg_name"].startswith("Img1") and p["platform"] == "jetson" and p["storage"] == "Default_FTP"
+    assert p["upgrade_path"] == "36.3 (6.0) -> 36.4.3 (6.2)" and "pkgIcon" not in p and "uploaded" in p
+    assert r["packages"][1]["upgrade_path"] == "36.3 -> 36.4.3"
+    assert any("verified=false" in n for n in r["notes"])
+    r = await images.list_os_image_packages(deps, platform="rockchip")
+    assert r["total"] == 1 and r["packages"][0]["platform"] == "rockchip"
+    r = await images.list_os_image_packages(deps, filter="Img1")
+    assert [p["version"] for p in r["packages"]] == ["0.1.0"]
+
+
+async def test_list_os_image_packages_pages_and_limits(deps, fake):
+    fake.ota_image_pkgs = [_img_pkg(i) for i in range(150)]
+    r = await images.list_os_image_packages(deps, limit=120)
+    assert r["total"] == 150 and len(r["packages"]) == 120 and any("30 more" in n for n in r["notes"])
+    r = await images.list_os_image_packages(deps, platform="jetson", limit=10)
+    assert r["total"] == 150 and len(r["packages"]) == 10
+
+
 # ---- registration -------------------------------------------------------------------------
 
 OTA_TOOLS = {"list_ota_candidates", "list_installable_devices", "get_ota_status", "get_ota_batch_result",
              "check_ota_readiness", "diagnose_ota_failure", "wait_for_ota_completion", "list_installable_apps",
-             "list_installed_apps"}
+             "list_installed_apps", "list_os_image_packages"}
 
 
 async def test_ota_toolset_is_read_only(deps):

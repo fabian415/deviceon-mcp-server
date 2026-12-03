@@ -478,6 +478,19 @@ class DeviceOnClient:
         data = await self._request("DELETE", "/upgradecontrol/upgrader", json=body)
         return self._coat(data)
 
+    async def ota_image_packages(self, search_key: str = "", start_index: int = 0,
+                                 obtain_cnt: int = 100) -> dict:
+        """GET /packagecontrol/image/packages: OS image packages in the repository (the Portal's
+        'OS Upgrade Packages' page), across all storages (stgId omitted = 0 = all) the caller can see.
+
+        -> {"e": [PackageMetadataInfo: storageId, storageName/stgName, pkgOwnerId, pkgName, pkgType, pkgTag,
+        pkgVersion, timeStamp, pkgTitle, pkgIcon (base64), verified, imgPlatform, imgBaseVer, imgBaseAlias,
+        imgTargetVer, imgTargetAlias}], "totalCnt", "startIndex"}. searchKey matches the package name.
+        """
+        params = {"searchKey": search_key, "sortKey": "TS", "sortType": "DESC",
+                  "startIndex": start_index, "obtainCnt": obtain_cnt}
+        return await self._request("GET", "/packagecontrol/image/packages", params=params) or {}
+
     async def ota_device_schedules(self, agent_id: str) -> list[dict]:
         """GET /schedulecontrol/somedevice/schedule: OTA schedules that apply to one device (own and group ones)."""
         data = await self._request("GET", "/schedulecontrol/somedevice/schedule", params={"agentId": agent_id})
