@@ -97,7 +97,7 @@ async def test_list_ota_candidates(deps, fake):
     r = await status.list_ota_candidates(deps)
     (d,) = r["devices"]
     assert d["did"] == DID and d["agent_update_available"] and d["locked_by"].startswith("OTA:")
-    assert d["image"]["current_version"] == "2.0.0"
+    assert d["image"]["package_base_version"] == "2.0.0"
     assert d["image"]["installable_packages"] == [{"pkg_name": IMG, "target_version": "2.1.0", "verified_package": True,
                                                    "validated_at": "2026-11-30 08:00:00.0"}]
     fake.ota_agent_update = False
@@ -744,3 +744,50 @@ async def test_app_uninstall_never_auto_confirmed(fake):
         assert "confirm_token" in r and fake.ota_installs == []
     finally:
         await client.aclose()
+
+
+OEM_INFO = """[General]
+Manufacturer: Advantech, Inc.
+Support_URL: www.advantech.com
+[AIM_Linux_Release]
+Platform_Name: NVIDIA
+Chip_Name: AGX-THOR, AGX-THOR-T4000
+Product_Name: AIR075A1
+Ram_Size: THOR-128G, T4000-64G
+OS_Distro: UBUNTU24.04-JP7.2
+Dailybuild_Image_Version: V39
+Officialbuild_Image_Version: V0.2.0
+Kernel_Version: KERNEL-6.8.12
+Storage: NVME, USB
+Build_Date: 2026-09-02
+"""
+
+
+def test_parse_oem_info():
+    from deviceon_mcp.tools.ota.device_image import parse_oem_info
+    raw = parse_oem_info(OEM_INFO)
+    assert raw["OS_Distro"] == "UBUNTU24.04-JP7.2" and raw["Officialbuild_Image_Version"] == "V0.2.0"
+    assert raw["Support_URL"] == "www.advantech.com" and raw["Ram_Size"] == "THOR-128G, T4000-64G"
+
+
+async def test_os_image_is_read_from_oem_info_on_linux(deps, fake):
+    """upgradeimg.current_version is a package's base version (here a test package's '36.3'), not the
+    image the device runs; get_ota_status reads /etc/OEMInfo.ini instead."""
+    fake.ostype = "Ubuntu 24.04.4 LTS"
+    fake.ota_image = {"platform": "Jetson", "current_version": "36.3", "upgrade": True, "packages": []}
+    deps.terminal.system_output = "__DOMCP_OEMINFO__\n" + OEM_INFO
+    r = await status.get_ota_status(deps, DID)
+    img = r["device"]["os_image"]
+    assert img["version"] == "UBUNTU24.04-JP7.2 V0.2.0"
+    assert img["dailybuild_version"] == "V39" and img["build_date"] == "2026-09-02"
+    assert "cat /etc/OEMInfo.ini" in deps.terminal.calls[-1]
+
+
+async def test_os_image_missing_file_and_windows(deps, fake):
+    fake.ostype = "Ubuntu 22.04"
+    deps.terminal.system_output = "__DOMCP_OEMINFO__\ncat: /etc/OEMInfo.ini: No such file or directory"
+    r = await status.get_ota_status(deps, DID)
+    assert "missing or empty" in r["device"]["os_image"]["error"]
+    fake.ostype = "Windows 10 Enterprise"
+    r = await status.get_ota_status(deps, DID)
+    assert "os_image" not in r["device"]

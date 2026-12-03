@@ -43,6 +43,14 @@ class Settings:
     # YOLO mode: action names (e.g. "run_command", "kill_process") or "all" whose request_* tool
     # executes immediately instead of returning a confirm token. Empty = always ask (default).
     auto_confirm: frozenset[str] = field(default_factory=frozenset)
+    # Toolset 'ota_publish': where downloaded installers, the winget index and built packages are kept
+    publish_cache_dir: str = ""
+    # Max wait for uploading a package to the Portal (the upload itself and the server-side processing)
+    upload_timeout_sec: int = 600
+    # Largest installer the publish tools download (MB)
+    publish_max_download_mb: int = 2048
+    # Language the AI writes App Store texts in (description, changelog), e.g. zh-TW, en-US
+    publish_language: str = "zh-TW"
 
     @staticmethod
     def from_env() -> "Settings":
@@ -77,7 +85,17 @@ class Settings:
             auto_confirm=frozenset(
                 a.strip().lower() for a in os.environ.get("DEVICEON_AUTO_CONFIRM", "").split(",") if a.strip()
             ),
+            publish_cache_dir=os.environ.get("DEVICEON_PUBLISH_CACHE_DIR") or default_cache_dir(),
+            upload_timeout_sec=_int("DEVICEON_UPLOAD_TIMEOUT_SEC", 600),
+            publish_max_download_mb=_int("DEVICEON_PUBLISH_MAX_DOWNLOAD_MB", 2048),
+            publish_language=os.environ.get("DEVICEON_PUBLISH_LANGUAGE") or "zh-TW",
         )
+
+
+def default_cache_dir() -> str:
+    """%LOCALAPPDATA%/deviceon-mcp on Windows, ~/.cache/deviceon-mcp elsewhere."""
+    base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(base, "deviceon-mcp")
 
 
 # OS-critical processes and the DeviceOn agent itself. Killing any of these would

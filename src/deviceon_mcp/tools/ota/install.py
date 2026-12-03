@@ -27,6 +27,7 @@ from ...deps import Deps
 from ..common.devices import agent_id, device_ref, get_device_checked, require_online
 from . import codes
 from .checks import check_ota_readiness
+from .device_image import read_os_image
 from .status import RUNNING, _AGENT_TYPE, list_entry
 
 ACTION = "ota_install"
@@ -53,8 +54,9 @@ async def _resolve(deps: Deps, dev: dict, pkg_name: str) -> dict:
             continue
         offered.append(p.get("pkgName"))
         if p.get("pkgName") == pkg_name:
+            os_image = await read_os_image(deps, dev)
             return {"kind": "image", "stg_id": p.get("stgId"), "pkg_owner_id": p.get("pkgOwnerId", 0),
-                    "from_version": img.get("current_version") or None,
+                    "from_version": (os_image or {}).get("version") or img.get("current_version") or None,
                     "to_version": p.get("target_version") or p.get("pkgVersion"),
                     "verified_package": p.get("isVerified")}
 

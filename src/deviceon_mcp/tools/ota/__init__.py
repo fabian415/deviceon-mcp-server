@@ -102,7 +102,9 @@ def register(mcp: FastMCP, deps: Deps) -> None:
         """OTA status of one device: running updates with progress, OTA schedules, lock, and update history.
 
         History lists each OTA job (time, action, package, result, error, duration); last_failure is the
-        newest failed or refused one. Read-only.
+        newest failed or refused one. On a Linux device device.os_image is the installed OS image, read
+        from /etc/OEMInfo.ini (version = OS_Distro + Officialbuild_Image_Version); use it, not the
+        package_base_version of list_ota_candidates, to tell which image the device runs. Read-only.
         """
         return await status.get_ota_status(deps, did, history_days)
 

@@ -7,6 +7,10 @@ dependencies = [
     "mcp>=1.12,<2",
     "httpx>=0.27",
     "websockets>=12,<16",
+    "pyyaml>=6",       # ota_publish: winget manifests
+    "pillow>=10",      # ota_publish: icons
+    "pefile>=2023.2.7",  # ota_publish: icon embedded in the installer
+    "olefile>=0.46",   # ota_publish: icon in an MSI's Icon table
 ]
 
 [project.optional-dependencies]

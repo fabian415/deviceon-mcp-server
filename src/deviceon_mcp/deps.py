@@ -26,6 +26,9 @@ class Deps:
     actions: dict[str, Any] = field(default_factory=dict)
     # terminal.TerminalClient (or a test double with the same async run()).
     terminal: Any = None
+    # httpx.AsyncClient for the public internet (toolset 'ota_publish': winget index, installers, icons).
+    # Created on first use; tests inject one with a mock transport.
+    web: Any = None
 
 
 # Optional progress callback: (progress, total, message)

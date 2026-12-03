@@ -156,6 +156,25 @@ class FakeDeviceOn:
         self.ota_agent_pkg = {"stgId": 1, "pkgVersion": "1.5.3", "pkgName": "WISEAgent-v1.5.3-abc.zip"}
         self.ota_image_pkgs: list[dict] = []       # packagecontrol/image/packages rows (PackageMetadataInfo)
         self.ota_requests: list[tuple[str, dict, str | None]] = []   # (path, query, Timeout header)
+        # App Store publishing (Add App): Portal choices, uploads and App Store entries received
+        self.pub_storages = [{"id": 1, "storageName": "Master", "protocol": "Azure", "master": True},
+                             {"id": 2, "storageName": "Factory Repo", "protocol": "FTP", "master": False}]
+        self.pub_tags = [{"tag": "win,x64", "title": "Windows (x64)", "deviceInfos": [{"agentId": AGENT_ID}]},
+                         {"tag": "ubuntu,x64", "title": "Ubuntu (x64)", "deviceInfos": []}]
+        self.pub_categories = [{"pcid": 1, "parentId": 0, "category": "tools", "title": "Tools", "description": "",
+                                "list": [{"pcid": 2, "parentId": 1, "category": "editor", "title": "Editor",
+                                          "list": []}]}]
+        self.pub_companies = [{"pcid": 5, "name": "Advantech", "website": "https://www.advantech.com"}]
+        self.pub_contacts = [{"cid": 9, "name": "Support Desk", "mail": "support@example.com", "canDel": False},
+                             {"cid": 10, "name": "Other", "mail": "other@example.com", "canDel": True}]
+        self.pub_used_types = {"WISEAgent"}
+        self.pub_uploads: list[dict] = []          # {"stgId", "name", "content"}
+        self.pub_upload_result: str | None = None  # forced errorCode of POST packagecontrol/package
+        self.pub_parse_error: str | None = None    # errorCode the async parse ends with (None = validate the zip)
+        self.pub_status_calls = 0
+        self.pub_details: list[dict] = []          # multipart parts of POST package/detail
+        self.pub_apps: dict[str, dict] = {}        # groupType -> PackageAppInfo (GET package/app)
+        self.pub_patches: list[tuple[dict, dict]] = []   # (query, multipart parts) of PATCH package/detail
 
     # -- simulated signal -----------------------------------------------
     def alive(self) -> bool:
@@ -237,7 +256,8 @@ class FakeDeviceOn:
         return httpx.Response(404, json={"error": f"unhandled {req.method} {path}"})
 
     def _control(self, req: httpx.Request, path: str, q: dict) -> httpx.Response | None:
-        body = json.loads(req.content) if req.content else {}
+        is_json = req.content and not req.headers.get("Content-Type", "").startswith("multipart/")
+        body = json.loads(req.content) if is_json else {}
         m = req.method
         if m == "GET" and path == f"/rmm/v1/power/devices/{DID}":
             return httpx.Response(200, json={"total": 1, "devices": [
@@ -296,6 +316,9 @@ class FakeDeviceOn:
         ota = self._ota(req, m, path, q)
         if ota is not None:
             return ota
+        pub = self._publish(req, m, path, q)
+        if pub is not None:
+            return pub
         if m == "GET" and path == "/rmm/v1/events/devices":
             return self._events(q)
         if m == "GET" and path.startswith("/rmm/v1/devlog/requests/"):
@@ -427,6 +450,102 @@ class FakeDeviceOn:
             return coat(self.ota_app_versions.get((int(mm.group(1)), q.get("groupType")), []))
         if path == "/rmm/schedulecontrol/somedevice/schedule":
             return coat(self.ota_schedules)
+        return None
+
+    # -- App Store publishing ----------------------------------------------
+    @staticmethod
+    def _multipart(req: httpx.Request) -> dict:
+        """{field: str, or (filename, bytes, content type) for file parts}; a non-multipart body fails loudly."""
+        import email
+        import email.policy
+
+        ctype = req.headers.get("Content-Type", "")
+        assert ctype.startswith("multipart/form-data"), f"expected multipart, got {ctype}"
+        msg = email.message_from_bytes(f"Content-Type: {ctype}\r\n\r\n".encode() + req.content,
+                                       policy=email.policy.HTTP)
+        out: dict = {}
+        for part in msg.iter_parts():
+            name = part.get_param("name", header="content-disposition")
+            data = part.get_payload(decode=True) or b""
+            fname = part.get_filename()
+            out[name] = (fname, data, part.get_content_type()) if fname else data.decode("utf-8")
+        return out
+
+    def _validate_pkg(self, name: str, content: bytes) -> str:
+        """Like PackageParser.doXmlParse: PackageDescription in the zip comment, sorted Tags matching the name,
+        file name = PackageType-v<Version>-<md5>.zip, Deploy.xml present."""
+        import hashlib
+        import io
+        import xml.etree.ElementTree as ET
+        import zipfile
+
+        z = zipfile.ZipFile(io.BytesIO(content))
+        root = ET.fromstring(z.comment.decode("utf-8"))
+        base = root.find("BaseSettings")
+        ptype, ver, tags = base.findtext("PackageType"), base.findtext("Version"), base.findtext("Tags")
+        if tags != ",".join(sorted(tags.split(","))) or ptype[ptype.index("(") + 1:-1] != tags:
+            return "PACKAGE_INVALID"
+        if name != f"{ptype}-v{ver}-{hashlib.md5(content).hexdigest()}.zip" or "Deploy.xml" not in z.namelist():
+            return "PACKAGE_INVALID"
+        return "SUCCESS"
+
+    def _publish(self, req: httpx.Request, m: str, path: str, q: dict) -> httpx.Response | None:
+        coat = lambda items: httpx.Response(200, json={"total": len(items), "e": items})  # noqa: E731
+        if m == "GET" and path == "/rmm/storagemanager/storages":
+            return httpx.Response(200, json={"e": self.pub_storages, "totalCnt": len(self.pub_storages),
+                                             "startIndex": 0})
+        if m == "GET" and path == "/rmm/otadevicemanager/tagDevice":
+            return httpx.Response(200, json={"total": len(self.pub_tags), "tags": self.pub_tags})
+        if m == "GET" and path == "/rmm/packagecontrol/cluster/package/category":
+            return coat(self.pub_categories)
+        if m == "GET" and path == "/rmm/packagecontrol/cluster/package/company":
+            return coat(self.pub_companies)
+        if m == "GET" and path == "/rmm/packagecontrol/contact":
+            return coat(self.pub_contacts)
+        if m == "GET" and path == "/rmm/packagecontrol/package/typeValid":
+            return httpx.Response(200, json={"pkgType": q["pkgType"], "valid": q["pkgType"] not in self.pub_used_types})
+        if m == "POST" and path == "/rmm/packagecontrol/package":
+            form = self._multipart(req)
+            fname, content, _ = form["files"]
+            stg = int(form["stgId"])
+            code = self.pub_upload_result or ("INACCESSIBLE_STORAGE" if stg == 1 else "SUCCESS")
+            if code == "SUCCESS":
+                self.pub_uploads.append({"stgId": stg, "name": fname, "content": content,
+                                         "parse": self.pub_parse_error or self._validate_pkg(fname, content)})
+            return httpx.Response(200, json=[{"name": fname, "pkgOwnerId": 77, "stgId": stg, "errorCode": code,
+                                              "oprtRetMsg": code}])
+        if m == "GET" and path == "/rmm/packagecontrol/byname/package/uploadstatus":
+            up = next((u for u in self.pub_uploads if u["name"] == q.get("name")), None)
+            if up is None or q.get("pkgOwnerId") != "77":
+                return coat([])
+            self.pub_status_calls += 1
+            if up["parse"] != "SUCCESS":
+                row = {"status": "PKG_PARSE_END", "errorCode": up["parse"], "errorMessage": up["parse"]}
+            else:
+                status = ["PKG_PARSE_END", "UPLOADING", "UPLOAD_END"][min(self.pub_status_calls - 1, 2)]
+                row = {"status": status, "errorCode": "SUCCESS"}
+            return coat([{"pkgName": up["name"], "pkgOwnerId": 77, "totalSize": len(up["content"]),
+                          "transferedSize": len(up["content"]), **row}])
+        if m == "GET" and path == "/rmm/packagecontrol/package/app":
+            app = self.pub_apps.get(q.get("groupType"))
+            if app is None:
+                return httpx.Response(400, json={"error": "Not Found"})
+            return httpx.Response(200, json=app)
+        if m == "PATCH" and path == "/rmm/packagecontrol/package/detail":
+            form = self._multipart(req)
+            self.pub_patches.append((q, form))
+            if q.get("groupType") not in self.pub_apps or not q.get("stgId"):
+                return httpx.Response(400, json={"error": "Invalid argument"})
+            return httpx.Response(200, json={"groupType": q["groupType"], "pkgOwnerId": 77, "errorCode": "SUCCESS",
+                                             "oprtRetMsg": "Success"})
+        if m == "POST" and path == "/rmm/packagecontrol/package/detail":
+            form = self._multipart(req)
+            self.pub_details.append(form)
+            if not form.get("groupType") or "stgId" not in form:
+                return httpx.Response(400, json={"error": "Invalid argument"})
+            self.pub_used_types.add(form["groupType"])
+            return httpx.Response(200, json={"groupType": form["groupType"], "pkgOwnerId": 77, "errorCode": "SUCCESS",
+                                             "oprtRetMsg": "Success"})
         return None
 
     # -- rule engine ------------------------------------------------------

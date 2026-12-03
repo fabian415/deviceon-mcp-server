@@ -491,6 +491,96 @@ class DeviceOnClient:
                   "startIndex": start_index, "obtainCnt": obtain_cnt}
         return await self._request("GET", "/packagecontrol/image/packages", params=params) or {}
 
+    # ---- App Store publishing (Portal: App management > Add App) --------------------------------
+
+    async def publish_storages(self) -> list[dict]:
+        """GET /storagemanager/storages: OTA repositories -> [StorageInfo: id, storageName, protocol, master, ...].
+        Uploads to a master storage are refused (INACCESSIBLE_STORAGE); the Portal hides them."""
+        return self._coat(await self._request("GET", "/storagemanager/storages"))
+
+    async def publish_os_tags(self) -> list[dict]:
+        """GET /otadevicemanager/tagDevice (needs EditProcess): the Portal's 'Operating system' choices ->
+        [{tag: sorted comma list e.g. 'win,x64', title: e.g. 'Windows (x64)', deviceInfos: [...]}]."""
+        data = await self._request("GET", "/otadevicemanager/tagDevice") or {}
+        return [t for t in data.get("tags") or [] if isinstance(t, dict)]
+
+    async def publish_categories(self) -> list[dict]:
+        """GET /packagecontrol/cluster/package/category -> [{pcid, category, title, description, list: [children]}].
+        Package detail 'categories' takes the 'category' values, comma separated."""
+        return self._coat(await self._request("GET", "/packagecontrol/cluster/package/category"))
+
+    async def publish_companies(self) -> list[dict]:
+        """GET /packagecontrol/cluster/package/company -> [{pcid, name, logo, description, website, ...}]."""
+        return self._coat(await self._request("GET", "/packagecontrol/cluster/package/company"))
+
+    async def publish_contacts(self) -> list[dict]:
+        """GET /packagecontrol/contact -> [{cid, name, mail, canDel}] (the Portal preselects the first)."""
+        return self._coat(await self._request("GET", "/packagecontrol/contact"))
+
+    async def publish_type_valid(self, group_type: str) -> bool:
+        """GET /packagecontrol/package/typeValid?pkgType=: whether an app id is still free for this account."""
+        data = await self._request("GET", "/packagecontrol/package/typeValid", params={"pkgType": group_type}) or {}
+        return bool(data.get("valid"))
+
+    async def publish_upload_package(self, stg_id: int, path: str, timeout_sec: int) -> list[dict]:
+        """POST /packagecontrol/package (multipart stgId + files): hands one package zip to the server, which then
+        parses and uploads it to the storage asynchronously (follow with publish_upload_status).
+        -> [PkgOprtResult: {name, pkgOwnerId, stgId, errorCode ('SUCCESS' = accepted), oprtRetMsg}]."""
+        import os
+        with open(path, "rb") as f:
+            data = await self._request(
+                "POST", "/packagecontrol/package", data={"stgId": str(stg_id)},
+                files={"files": (os.path.basename(path), f, "application/zip")},
+                timeout=httpx.Timeout(timeout_sec, connect=30))
+        return self._coat(data)
+
+    async def publish_upload_status(self, name: str, stg_id: int, pkg_owner_id: int) -> list[dict]:
+        """GET /packagecontrol/byname/package/uploadstatus -> [PackageUploadStatusInfo: pkgName, status (EStatusCode
+        name: PKG_PARSE_START/END, UPLOAD_START, UPLOADING, UPLOAD_END ...), errorCode, errorMessage, totalSize,
+        transferedSize]. Empty once the server forgot the job (or before it registered it)."""
+        params = {"name": name, "stgId": stg_id, "pkgOwnerId": pkg_owner_id}
+        data = await self._request("GET", "/packagecontrol/byname/package/uploadstatus", params=params,
+                                   headers=self._OTA_HEADERS)
+        return self._coat(data)
+
+    async def publish_package_info(self, name: str, stg_id: int) -> list[dict]:
+        """GET /packagecontrol/byname/package: the stored package record, empty when it is not (yet) in the DB."""
+        try:
+            data = await self._request("GET", "/packagecontrol/byname/package", params={"name": name, "stgId": stg_id})
+        except DeviceOnError as ex:
+            if ex.status in (400, 404):
+                return []
+            raise
+        return self._coat(data)
+
+    async def publish_package_detail(self, fields: dict[str, str], icon: tuple[str, bytes, str] | None) -> dict:
+        """POST /packagecontrol/package/detail (multipart): the App Store entry of a groupType (title, description,
+        company, contact, icon ...), as the Portal's Add App wizard sends it after the upload.
+        -> {groupType, pkgOwnerId, errorCode, oprtRetMsg}."""
+        # Every field as its own part: with plain data= and no file httpx would send urlencoded, which the
+        # endpoint (@Consumes multipart) rejects.
+        parts: list[tuple[str, tuple]] = [(k, (None, v)) for k, v in fields.items()]
+        if icon:
+            parts.append(("icon", icon))
+        return await self._request("POST", "/packagecontrol/package/detail", files=parts) or {}
+
+    async def publish_app_detail(self, group_type: str) -> dict:
+        """GET /packagecontrol/package/app?groupType=: the App Store entry (PackageAppInfo: groupType, title,
+        categories[], description, keywords[], contact_id, comId, icon, image1..5 as data URLs, lastupdate,
+        stgInfos ...). 400 'Not Found' when the account cannot see it."""
+        return await self._request("GET", "/packagecontrol/package/app", params={"groupType": group_type}) or {}
+
+    async def publish_update_detail(self, stg_id: int, group_type: str, fields: dict[str, str],
+                                    icon: tuple[str, bytes, str] | None) -> dict:
+        """PATCH /packagecontrol/package/detail?stgId=&groupType= (multipart), as the Portal's Edit App Information.
+        Not a partial update: title, description, keywords, categories, contact, images and lastupdate are set from
+        the form (missing = cleared), so callers send the current values back."""
+        parts: list[tuple[str, tuple]] = [(k, (None, v)) for k, v in fields.items()]
+        if icon:
+            parts.append(("icon", icon))
+        return await self._request("PATCH", "/packagecontrol/package/detail",
+                                   params={"stgId": stg_id, "groupType": group_type}, files=parts) or {}
+
     async def ota_device_schedules(self, agent_id: str) -> list[dict]:
         """GET /schedulecontrol/somedevice/schedule: OTA schedules that apply to one device (own and group ones)."""
         data = await self._request("GET", "/schedulecontrol/somedevice/schedule", params={"agentId": agent_id})

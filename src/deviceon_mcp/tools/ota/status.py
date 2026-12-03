@@ -24,6 +24,7 @@ from ...client import DeviceOnError
 from ...deps import Deps
 from ..common.devices import agent_id, device_ref, get_device_checked, ms_to_local_iso
 from . import codes
+from .device_image import read_os_image
 
 MAX_GROUPS = 50
 _ORDINALS = {name: i for i, name in enumerate(codes.ERROR_CODES)}   # Java enum declaration order
@@ -79,7 +80,8 @@ def update_info(d: dict) -> dict:
         } for p in img.get("packages") or [] if isinstance(p, dict)]
         out["image"] = {
             "platform": img.get("platform"),
-            "current_version": img.get("current_version") or None,
+            # imgBaseVer of a package, not what the device runs; see device_image.read_os_image.
+            "package_base_version": img.get("current_version") or None,
             "installable_packages": pkgs,
         }
     return out
@@ -407,6 +409,9 @@ async def get_ota_status(deps: Deps, did: int, history_days: int = 7) -> dict:
     lock = dev.get("lock")
     if lock not in (None, "", codes.NONE_LOCK):
         out["device"]["locked_by"] = lock
+    os_image = await read_os_image(deps, dev)
+    if os_image is not None:
+        out["device"]["os_image"] = os_image
 
     try:
         running = [_running_item(s) for s in await deps.client.ota_install_status(aid)]
@@ -564,7 +569,9 @@ async def wait_for_ota_completion(deps: Deps, did: int, pkg_name: str | None = N
                        "Installed; the device is still offline (restarting?). Call wait_for_device_online(did, "
                        "timeout_sec=3600): after an OS image update the first boot can take up to an hour."
                        if ok else "Call diagnose_ota_failure(did) for the cause and the fix.")
-                return report(job["result"], finished=True, job=job, next_step=nxt)
+                os_image = await read_os_image(deps, dev) if ok else None
+                return report(job["result"], finished=True, job=job, next_step=nxt,
+                              **({"os_image": os_image} if os_image else {}))
             if waited - idle_since >= RESULT_GRACE_SEC and dev.get("connected"):
                 if job is None and last is None:
                     return report("not_found", finished=False,
