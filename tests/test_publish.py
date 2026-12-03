@@ -22,7 +22,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 
 from deviceon_mcp import actions
 from deviceon_mcp.tools import register_toolsets
-from deviceon_mcp.tools.publish import icon, package, publish, scripts, winget
+from deviceon_mcp.tools.publish import icon, package, publish, scripts, trial, winget
 
 WID = "Contoso.Editor"
 VER = "4.2.1"
@@ -75,6 +75,7 @@ class FakeWinget:
         self.tamper_manifest = False
         self.tamper_installer = False
         self.site = False          # serve https://contoso.example with icon links
+        self.choco = False         # Chocolatey search answers with packages (one of them the same app)
         self.downloads: list[str] = []
         self._build()
 
@@ -119,6 +120,20 @@ class FakeWinget:
             return httpx.Response(200, content=self.msi + (b"!" if self.tamper_installer else b""))
         if url == "https://cdn.winget.microsoft.com/icons/abc.png":
             return httpx.Response(200, content=self.icon)
+        if self.choco and req.url.host == "community.chocolatey.org" and req.url.path == "/api/v2/Search()":
+            def entry(title, project, icon_url):
+                return (f"<entry><m:properties><d:Title>{title}</d:Title><d:ProjectUrl>{project}</d:ProjectUrl>"
+                        f"<d:IconUrl>{icon_url}</d:IconUrl></m:properties></entry>")
+            xml = ("<feed>"
+                   + entry("Contoso Editor Pro", "https://contoso.example", "https://icons.example/pro.png")
+                   + entry("Contoso Editor", "https://other.example", "https://icons.example/other.png")
+                   + entry("Contoso Editor", "http://www.contoso.example/editor", "https://icons.example/editor.png")
+                   + "</feed>")
+            return httpx.Response(200, text=xml, headers={"content-type": "application/atom+xml"})
+        if url == "https://icons.example/editor.png":
+            return httpx.Response(200, content=_png(128))
+        if url in ("https://icons.example/pro.png", "https://icons.example/other.png"):
+            return httpx.Response(200, content=_png(256))      # bigger, but not the same app
         if self.site and url == "https://contoso.example":
             return httpx.Response(200, headers={"content-type": "text/html"}, text=(
                 '<html><head><link rel="icon" href="/favicon-16.png" sizes="16x16">'
@@ -147,6 +162,9 @@ async def pdeps(deps, wg, tmp_path, monkeypatch):
     monkeypatch.setattr(publish, "authenticode", sig)
     actions.register_action(deps, publish.ACTION, "Publish app to App Store", publish.execute)
     actions.register_action(deps, publish.ICON_ACTION, "Update App Store icon", publish.execute_update_icon)
+    actions.register_action(deps, publish.VERSION_ACTION, "Publish new app version", publish.execute_version)
+    actions.register_action(deps, publish.DELETE_ACTION, "Delete app from App Store", publish.execute_delete)
+    actions.register_action(deps, trial.ACTION, "Trial install on a test device", trial.execute)
     yield deps
     await deps.web.aclose()
 
@@ -355,9 +373,15 @@ async def test_publish_existing_company_and_options(pdeps, fake):
 
 async def test_publish_refusals(pdeps, fake, wg):
     fake.pub_used_types.add("ContosoEditor")
-    with pytest.raises(ToolError, match="already exists"):
+    with pytest.raises(ToolError, match="used by another DeviceOn account"):
         await _request(pdeps)
     fake.pub_used_types.discard("ContosoEditor")
+    # typeValid is true for the account's own app, so existence is checked through its packages
+    fake.ota_app_storages["ContosoEditor"] = [{"stgId": 2, "stgName": "Factory Repo"}]
+    fake.ota_app_versions[(2, "ContosoEditor")] = [{"version": "4.1.0", "platforms": ["Windows (x64)"]}]
+    with pytest.raises(ToolError, match="already exists in the App Store .*request_publish_version"):
+        await _request(pdeps)
+    fake.ota_app_storages.pop("ContosoEditor")
     with pytest.raises(ToolError, match="category 'games' not found"):
         await _request(pdeps, categories=["games"])
     with pytest.raises(ToolError, match="at most 3"):
@@ -409,7 +433,7 @@ async def test_toolset_registration_never_auto_confirms(fake, tmp_path):
     assert {"search_app_source", "get_app_source", "list_publish_options", "request_publish_app",
             "confirm_action"} <= names
     assert publish.ACTION in d.actions and publish.ICON_ACTION in d.actions
-    assert "request_update_app_icon" in names
+    assert {"request_update_app_icon", "request_publish_version", "list_app_versions", "request_delete_app"} <= names
     await client.aclose()
 
 
@@ -463,11 +487,8 @@ async def test_update_icon_of_published_app(pdeps, fake, wg):
     assert out["status"] == "icon_updated"
     q, form = fake.pub_patches[0]
     assert q == {"stgId": "2", "groupType": "PuTTY"}
-    # everything else is sent back unchanged (the PATCH is not partial)
-    assert form["title"] == "PuTTY" and form["categories"] == "tools,editor" and form["keywords"] == "ssh,telnet"
-    assert form["description"] == "<p>SSH 用戶端</p>" and form["description_short"] == "SSH 用戶端"
-    assert (form["comId"], form["contact_id"], form["lastupdate"]) == ("6", "9", "12/03/2026")
-    assert form["image1"] == "data:image/png;base64,SHOT1" and form["image2"] == ""
+    # the PATCH is partial (skipNull): only the icon is sent, everything else stays as it is
+    assert set(form) == {"icon"}
     fname, data, ctype = form["icon"]
     assert ctype == "image/png" and icon.px(data) == 128
 
@@ -485,4 +506,239 @@ async def test_update_icon_from_url_and_no_icon_found(pdeps, fake, wg):
     wg._build()
     with pytest.raises(ToolError, match="no icon found"):
         await publish.request_update_app_icon(pdeps, "PuTTY", winget_id=WID)
+
+
+# ---- new version / delete ------------------------------------------------------------------------
+
+def _existing_app(fake, versions=("4.1.0",)):
+    fake.ota_app_storages["ContosoEditor"] = [{"stgId": 2, "stgName": "Factory Repo"}]
+    fake.ota_app_versions[(2, "ContosoEditor")] = [{"version": v, "platforms": ["Windows (x64)"]} for v in versions]
+    fake.pub_pkgs["ContosoEditor"] = [{"pkgName": f"ContosoEditor(win,x64)-v{v}-{i:032x}.zip", "pkgVersion": v,
+                                       "pkgFeatureTags": "removeFile"} for i, v in enumerate(versions)]
+    fake.pub_apps["ContosoEditor"] = {"groupType": "ContosoEditor", "title": "Contoso Editor", "ownerId": 77,
+                                      "platforms": ["Windows (x64)"]}
+
+
+async def test_publish_new_version(pdeps, fake, wg):
+    _existing_app(fake)
+    res = await publish.request_publish_version(pdeps, "ContosoEditor", WID, changelog="修正錯誤")
+    s = res["summary"]
+    assert s["app"]["version"] == "4.1.0 -> 4.2.1" and s["package"]["operating_system"] == "Windows (x64) [win,x64]"
+    assert s["changelog"] == "修正錯誤" and set(s["scripts"]) == {"install.bat", "uninstall.bat"}
+    assert not fake.pub_uploads
+    out = await actions.confirm_action(pdeps, res["confirm_token"])
+    assert out["status"] == "version_published" and "store_entry_error" not in out
+    up = fake.pub_uploads[0]
+    assert up["parse"] == "SUCCESS" and up["name"].startswith("ContosoEditor(win,x64)-v4.2.1-")
+    q, form = fake.pub_patches[0]
+    assert q == {"stgId": "2", "groupType": "ContosoEditor"}
+    assert set(form) == {"version", "lastupdate"} and form["version"] == "4.2.1"   # like the Portal: nothing else
+    assert not fake.pub_details                                                    # no new App Store entry
+
+
+async def test_new_version_refusals(pdeps, fake):
+    with pytest.raises(ToolError, match="has no package in the App Store"):
+        await publish.request_publish_version(pdeps, "ContosoEditor", WID)
+    _existing_app(fake, ("4.2.1", "4.1.0"))
+    with pytest.raises(ToolError, match="already in the App Store"):
+        await publish.request_publish_version(pdeps, "ContosoEditor", WID)
+    _existing_app(fake, ("5.0.0",))
+    with pytest.raises(ToolError, match="not newer than the newest published version 5.0.0"):
+        await publish.request_publish_version(pdeps, "ContosoEditor", WID)
+    assert not fake.pub_uploads
+
+
+async def test_list_versions_and_delete_one(pdeps, fake):
+    _existing_app(fake, ("4.2.1", "4.1.0"))
+    fake.pub_schedules["ContosoEditor"] = 1
+    lst = await publish.list_app_versions(pdeps, "ContosoEditor")
+    assert [v["version"] for v in lst["versions"]] == ["4.2.1", "4.1.0"]
+    assert lst["versions"][0]["packages"][0].startswith("ContosoEditor(win,x64)-v4.2.1-")
+    with pytest.raises(ToolError, match="has no version 9.0.0"):
+        await publish.request_delete_app(pdeps, "ContosoEditor", "9.0.0")
+    res = await publish.request_delete_app(pdeps, "ContosoEditor", "4.2.1")
+    assert res["summary"]["delete"].startswith("version 4.2.1 of ContosoEditor")
+    assert any("newest version; 4.1.0 becomes" in w for w in res["warnings"])
+    assert any("1 OTA schedule" in w for w in res["warnings"])
+    assert not fake.pub_deletes
+    out = await actions.confirm_action(pdeps, res["confirm_token"])
+    assert (out["status"], out["version"], out["remaining_versions"]) == ("deleted", "4.2.1", ["4.1.0"])
+    path, params = fake.pub_deletes[0]
+    assert path.endswith("cluster/package") and params["stgId"] == ["2"] and len(params["names"]) == 1
+    assert fake.pub_delete_status_calls >= 2                 # waited for DELETE_END
+
+
+async def test_delete_whole_app_and_verify(pdeps, fake):
+    _existing_app(fake, ("4.2.1", "4.1.0"))
+    res = await publish.request_delete_app(pdeps, "ContosoEditor")
+    assert "whole app ContosoEditor (all 2 versions" in res["summary"]["delete"]
+    await actions.confirm_action(pdeps, res["confirm_token"])
+    path, params = fake.pub_deletes[0]
+    assert path.endswith("bytype/package") and params["groupType"] == ["ContosoEditor"]
+    with pytest.raises(ToolError, match="has no package"):
+        await publish.list_app_versions(pdeps, "ContosoEditor")
+    # the server says success but nothing went away (e.g. another account owns it): reported, not hidden
+    _existing_app(fake)
+    fake.pub_delete_ignored = True
+    res = await publish.request_delete_app(pdeps, "ContosoEditor")
+    with pytest.raises(ToolError, match="still has version"):
+        await actions.confirm_action(pdeps, res["confirm_token"])
+
+
+# ---- trial install ----------------------------------------------------------------------------------
+
+from fake_deviceon import AGENT_ID, DID  # noqa: E402
+
+
+def _trial_setup(fake):
+    _existing_app(fake)
+    fake.ota_known_types.add("ContosoEditor")      # caninstall accepts the app's groupType
+    fake.now += 90_000                             # out of the fake's CPU spike
+
+
+def _entry(version="4.1.0"):
+    return {"pkgType": "ContosoEditor(win,x64)", "title": "Contoso Editor", "pkgVersion": version,
+            "installedPkgName": f"ContosoEditor(win,x64)-v{version}-{0:032x}.zip", "storageId": 2,
+            "pkgOwnerId": 77, "removable": True}
+
+
+def _fake_wait(fake, monkeypatch, install="success", leave_entry=True, uninstall="success", remove_entry=True):
+    calls = []
+
+    async def wait(deps, did, pkg_name=None, timeout_sec=1800, poll_sec=15, progress=None, since_ms=None):
+        calls.append({"pkg_name": pkg_name, "since_ms": since_ms, "timeout_sec": timeout_sec})
+        phase = "install" if len(calls) == 1 else "uninstall"
+        if phase == "install":
+            if leave_entry:
+                fake.ota_device_packages[AGENT_ID] = [_entry()]
+            result = install
+        else:
+            if remove_entry:
+                fake.ota_device_packages[AGENT_ID] = []
+            result = uninstall
+        fake.now += 30_000
+        job = {"session_id": len(calls), "result": result}
+        if result == "failed":
+            job["error"] = {"name": "DEPLOY_FAILED"}
+        return {"result": result, "finished": True, "job": job, "waited_sec": 30}
+
+    monkeypatch.setattr(trial.status, "wait_for_ota_completion", wait)
+    return calls
+
+
+async def test_list_trial_devices(pdeps, fake):
+    _trial_setup(fake)
+    out = await trial.list_trial_devices(pdeps, "ContosoEditor")
+    assert out["version"] == "4.1.0" and [d["did"] for d in out["devices"]] == [DID]
+    assert "uninstalls it" in out["notes"][0]
+    fake.ota_device_packages[AGENT_ID] = [_entry("4.0.0")]      # an older version already there
+    out = await trial.list_trial_devices(pdeps, "ContosoEditor")
+    assert out["devices"] == [] and "trial's uninstall would remove it" in out["not_suitable"][0]["why"]
+
+
+async def test_trial_passes_and_cleans_up(pdeps, fake, monkeypatch):
+    _trial_setup(fake)
+    calls = _fake_wait(fake, monkeypatch)
+    res = await trial.request_trial_install(pdeps, "ContosoEditor", DID)
+    assert res["summary"]["app"] == "Contoso Editor 4.1.0" and len(res["summary"]["plan"]) == 4
+    assert "ends as it was before" in res["summary"]["clean_up"]
+    assert not fake.ota_installs                                  # nothing sent before the yes
+    out = await actions.confirm_action(pdeps, res["confirm_token"])
+    assert out["result"] == "passed" and out["device_clean"] is True
+    assert out["installed_check"] == "DeviceOn lists ContosoEditor 4.1.0"
+    assert out["removed_check"] == "DeviceOn no longer lists the app"
+    install, uninstall = fake.ota_installs
+    assert install["groupType"] == "ContosoEditor" and install["version"] == "4.1.0" and install["pkgOwnerId"] == 77
+    assert uninstall["pkgName"] == _entry()["installedPkgName"] and uninstall["stgId"] == 2
+    assert fake.ota_install_paths == ["/rmm/upgradecontrol/devgroup/upgrader", "DELETE /rmm/upgradecontrol/upgrader"]
+    # the uninstall wait only counts jobs that started after the install finished
+    assert calls[0]["pkg_name"] == "ContosoEditor" and calls[1]["pkg_name"] == _entry()["installedPkgName"]
+    assert calls[1]["since_ms"] > calls[0]["since_ms"]
+
+
+async def test_trial_failed_install_leftovers_are_removed(pdeps, fake, monkeypatch):
+    _trial_setup(fake)
+    _fake_wait(fake, monkeypatch, install="failed", leave_entry=True)
+    res = await trial.request_trial_install(pdeps, "ContosoEditor", DID)
+    out = await actions.confirm_action(pdeps, res["confirm_token"])
+    assert out["result"] == "install_failed" and out["device_clean"] is True
+    assert out["install"]["error"] == {"name": "DEPLOY_FAILED"} and len(fake.ota_installs) == 2
+
+
+async def test_trial_failed_install_nothing_to_remove(pdeps, fake, monkeypatch):
+    _trial_setup(fake)
+    _fake_wait(fake, monkeypatch, install="failed", leave_entry=False)
+    res = await trial.request_trial_install(pdeps, "ContosoEditor", DID)
+    out = await actions.confirm_action(pdeps, res["confirm_token"])
+    assert out["result"] == "install_failed" and out["device_clean"] is None and len(fake.ota_installs) == 1
+    assert "diagnose_ota_failure" in out["next_step"]
+
+
+async def test_trial_uninstall_failure_is_reported(pdeps, fake, monkeypatch):
+    _trial_setup(fake)
+    _fake_wait(fake, monkeypatch, uninstall="failed", remove_entry=True)   # list dropped it, the job failed
+    res = await trial.request_trial_install(pdeps, "ContosoEditor", DID)
+    out = await actions.confirm_action(pdeps, res["confirm_token"])
+    assert out["result"] == "uninstall_failed" and out["device_clean"] is False
+    assert "Programs and Features" in out["next_step"]
+
+
+async def test_trial_refusals(pdeps, fake):
+    _trial_setup(fake)
+    fake.ota_device_packages[AGENT_ID] = [_entry()]
+    with pytest.raises(ToolError, match="already has ContosoEditor"):
+        await trial.request_trial_install(pdeps, "ContosoEditor", DID)
+    fake.ota_device_packages[AGENT_ID] = []
+    fake.ota_installable[1] = []
+    with pytest.raises(ToolError, match="does not offer"):
+        await trial.request_trial_install(pdeps, "ContosoEditor", DID)
+    fake.ota_installable[1] = [AGENT_ID]
+    for p in fake.pub_pkgs["ContosoEditor"]:
+        p["pkgFeatureTags"] = ""
+    with pytest.raises(ToolError, match="no uninstall step"):
+        await trial.request_trial_install(pdeps, "ContosoEditor", DID)
+    assert not fake.ota_installs
+
+
+async def test_trial_tools_need_ota_control(fake, tmp_path):
+    from conftest import make_settings
+    from deviceon_mcp.client import DeviceOnClient
+    from deviceon_mcp.confirm_store import ConfirmStore
+    from deviceon_mcp.deps import Deps
+
+    for toolsets, expected in ((("ota_publish",), False), (("ota_publish", "ota_control"), True)):
+        settings = make_settings(toolsets=toolsets, publish_cache_dir=str(tmp_path))
+        client = DeviceOnClient(settings, transport=fake.transport())
+        d = Deps(settings=settings, client=client, confirm=ConfirmStore(300))
+        mcp = FastMCP("t")
+        register_toolsets(mcp, d, toolsets)
+        names = {t.name for t in await mcp.list_tools()}
+        assert ({"list_trial_devices", "request_trial_install"} <= names) is expected
+        await client.aclose()
+
+
+async def test_trial_pending_results(pdeps, fake, monkeypatch):
+    # install result not written yet but DeviceOn lists the version: accepted; the same for the uninstall is not,
+    # because DeviceOn drops the app from its list even when the uninstall fails
+    _trial_setup(fake)
+    _fake_wait(fake, monkeypatch, install="result_pending", uninstall="result_pending")
+    res = await trial.request_trial_install(pdeps, "ContosoEditor", DID)
+    out = await actions.confirm_action(pdeps, res["confirm_token"])
+    assert out["install"]["note"].startswith("result not recorded yet")
+    assert out["result"] == "uninstall_result_pending" and out["device_clean"] is None
+    assert "get_ota_status" in out["next_step"]
+
+
+async def test_icon_from_chocolatey_same_app_only(pdeps, wg):
+    # No winget icon; the exe installer's own icon would be the setup tool's. The Chocolatey package with the
+    # same title AND project domain wins; a same-titled package of another domain and a similar title do not.
+    wg.manifest.pop("Icons")
+    wg.choco = True
+    wg.site = True
+    wg._build()
+    res = await _request(pdeps, installer_type="nullsoft")
+    assert res["summary"]["store_entry"]["icon"] == "chocolatey package, 128 px"
+    assert "https://icons.example/editor.png" in wg.downloads
+    assert "https://icons.example/other.png" not in wg.downloads and "https://icons.example/pro.png" not in wg.downloads
+    assert not any(u.startswith("https://contoso.example") for u in wg.downloads)   # website not needed
 

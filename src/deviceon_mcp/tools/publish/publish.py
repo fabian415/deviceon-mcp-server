@@ -35,7 +35,7 @@ from ...client import DeviceOnError
 from ...deps import Deps
 from . import icon as icons
 from . import package, scripts
-from .winget import Winget
+from .winget import Winget, version_key
 
 log = logging.getLogger("deviceon_mcp.publish")
 
@@ -405,6 +405,66 @@ def _pick_contact(contacts: list[dict], contact: str | None) -> dict | None:
     return hit
 
 
+async def _app_versions(deps: Deps, group_type: str) -> tuple[dict | None, list[dict]]:
+    """(storage holding the app's newest version, its versions newest first); (None, []) when the app has no
+    package. typeValid is not enough to tell: it only says whether ANOTHER account uses the app id."""
+    storages = await _call("the app's repository", deps.client.ota_app_latest_storages(group_type))
+    if not storages or storages[0].get("stgId") is None:
+        return None, []
+    stg = storages[0]
+    versions = await _call("the app's versions", deps.client.ota_app_versions(stg["stgId"], group_type))
+    versions = sorted((v for v in versions if v.get("version")), key=lambda v: version_key(v["version"]), reverse=True)
+    return stg, versions
+
+
+async def _build_from_winget(deps: Deps, m: dict, inst: dict, group_type: str, dv: str, tag: dict,
+                             changelog: str | None, reboot: bool) -> dict:
+    """Download + check the installer, write the scripts, build the package zip. Shared by new apps and new
+    versions. -> {built, texts, installer_path, warnings, source (summary), changelog}."""
+    file_name = scripts.safe_file_name(str(inst.get("InstallerUrl") or ""), inst, f"{group_type}-{dv}-setup")
+    if not inst.get("InstallerUrl") or not inst.get("InstallerSha256"):
+        raise ToolError("the winget installer entry has no URL or SHA-256; refusing to publish it.")
+    installer_path = await download_installer(deps, str(inst["InstallerUrl"]), str(inst["InstallerSha256"]), file_name)
+    sig = await authenticode(installer_path)
+
+    texts = scripts.build_scripts(m, inst, file_name)
+    files: dict[str, str | bytes] = {file_name: installer_path}
+    files.update({n: scripts.script_bytes(n, c) for n, c in texts.items()})
+    log_text = (changelog or _text(m.get("ReleaseNotes"))
+                or (f"Release notes: {m['ReleaseNotesUrl']}" if m.get("ReleaseNotesUrl") else f"{m.get('PackageName')} {dv}"))
+    out_dir = os.path.join(deps.settings.publish_cache_dir, "build", group_type, dv)
+    shutil.rmtree(out_dir, ignore_errors=True)
+    built = await asyncio.to_thread(
+        package.build_package, out_dir, group_type, dv, str(tag["tag"]), str(tag.get("title") or tag["tag"]),
+        log_text, files, scripts.INSTALL_FILE, scripts.UNINSTALL_FILE, reboot)
+
+    warnings = [WARNING]
+    license_text = _text(m.get("License"), 200)
+    if not license_text or _REDISTRIBUTION_RISK.search(license_text):
+        warnings.append(f"license '{license_text or 'unknown'}': make sure you may redistribute this installer "
+                        "inside your organisation.")
+    if sig is None:
+        sig_text = "not checked (only on Windows)"
+    else:
+        sig_text = f"{sig.get('status')}" + (f", {sig.get('signer')}" if sig.get("signer") else "")
+        if str(sig.get("status")) != "Valid":
+            warnings.append(f"the installer's Authenticode signature is {sig.get('status')}.")
+    if str(inst.get("Scope") or "").lower() == "user":
+        warnings.append("this is a per-user installer; the agent runs it as SYSTEM, so it installs for that account.")
+    if reboot:
+        warnings.append("reboot=true: devices restart after the install.")
+    source = {
+        "winget_id": m.get("PackageIdentifier"), "winget_version": m["PackageVersion"],
+        "installer": f"{inst.get('Architecture')} {scripts.installer_type(inst)}"
+                     + (f", scope {inst.get('Scope')}" if inst.get("Scope") else ""),
+        "url": inst.get("InstallerUrl"), "sha256": str(inst["InstallerSha256"]).lower(),
+        "sha256_check": "matches the winget manifest", "signature": sig_text,
+        "license": license_text or None, "publisher": _text(m.get("Publisher"), 200) or None,
+    }
+    return {"built": built, "texts": texts, "installer_path": installer_path, "warnings": warnings,
+            "source": source, "changelog": log_text, "out_dir": out_dir}
+
+
 async def request_publish_app(
     deps: Deps,
     winget_id: str,
@@ -434,8 +494,13 @@ async def request_publish_app(
     dv = package.normalize_version(deviceon_version or m["PackageVersion"])
 
     if not await _call("the app id check", deps.client.publish_type_valid(group_type)):
-        raise ToolError(f"app id '{group_type}' (from app_name '{app_name}') already exists in DeviceOn. Use another "
-                        "app_name; to add a new version of an existing app use the Portal (not supported here yet).")
+        raise ToolError(f"app id '{group_type}' (from app_name '{app_name}') is used by another DeviceOn account; "
+                        "use another app_name.")
+    existing, _vers = await _app_versions(deps, group_type)
+    if existing is not None:
+        raise ToolError(f"app '{group_type}' already exists in the App Store (newest version "
+                        f"{_vers[0]['version'] if _vers else '?'}). For a new version use request_publish_version; "
+                        "to start over, request_delete_app first.")
     storages = await _call("the repositories", deps.client.publish_storages())
     stg = _pick_storage(storages, storage)
     tags = await _call("the operating systems", deps.client.publish_os_tags())
@@ -449,28 +514,10 @@ async def request_publish_app(
         raise ToolError("the winget manifest names no publisher; pass company (an existing company or a new name).")
     com = _company_by_name(companies, com_name)
 
-    # installer: download, hash, signature
-    file_name = scripts.safe_file_name(str(inst.get("InstallerUrl") or ""), inst, f"{group_type}-{dv}-setup")
-    if not inst.get("InstallerUrl") or not inst.get("InstallerSha256"):
-        raise ToolError("the winget installer entry has no URL or SHA-256; refusing to publish it.")
-    installer_path = await download_installer(deps, str(inst["InstallerUrl"]), str(inst["InstallerSha256"]), file_name)
-    sig = await authenticode(installer_path)
-
-    # icon
-    icon_png, icon_src = await icons.find_icon(_web(deps), m, installer_path, app_name)
-
-    # scripts and package
-    texts = scripts.build_scripts(m, inst, file_name)
-    files: dict[str, str | bytes] = {file_name: installer_path}
-    files.update({n: scripts.script_bytes(n, c) for n, c in texts.items()})
-    log_text = (changelog or _text(m.get("ReleaseNotes"))
-                or (f"Release notes: {m['ReleaseNotesUrl']}" if m.get("ReleaseNotesUrl") else f"{m.get('PackageName')} {dv}"))
-    out_dir = os.path.join(deps.settings.publish_cache_dir, "build", group_type, dv)
-    shutil.rmtree(out_dir, ignore_errors=True)
-    built = await asyncio.to_thread(
-        package.build_package, out_dir, group_type, dv, str(tag["tag"]), str(tag.get("title") or tag["tag"]),
-        log_text, files, scripts.INSTALL_FILE, scripts.UNINSTALL_FILE, reboot)
-    icon_path = os.path.join(out_dir, "icon.png")
+    b = await _build_from_winget(deps, m, inst, group_type, dv, tag, changelog, reboot)
+    built, texts, log_text = b["built"], b["texts"], b["changelog"]
+    icon_png, icon_src = await icons.find_icon(_web(deps), m, b["installer_path"], app_name)
+    icon_path = os.path.join(b["out_dir"], "icon.png")
     with open(icon_path, "wb") as f:
         f.write(icon_png)
 
@@ -490,35 +537,14 @@ async def request_publish_app(
         fields.update({"comName": com_name, "website": str(m.get("PublisherUrl") or m.get("PackageUrl") or ""),
                        "comDesc": ""})
 
-    warnings = [WARNING]
-    license_text = _text(m.get("License"), 200)
-    if not license_text or _REDISTRIBUTION_RISK.search(license_text):
-        warnings.append(f"license '{license_text or 'unknown'}': make sure you may redistribute this installer "
-                        "inside your organisation.")
-    if sig is None:
-        sig_text = "not checked (only on Windows)"
-    else:
-        sig_text = f"{sig.get('status')}" + (f", {sig.get('signer')}" if sig.get("signer") else "")
-        if str(sig.get("status")) != "Valid":
-            warnings.append(f"the installer's Authenticode signature is {sig.get('status')}.")
-    if str(inst.get("Scope") or "").lower() == "user":
-        warnings.append("this is a per-user installer; the agent runs it as SYSTEM, so it installs for that account.")
+    warnings = b["warnings"]
     if share:
         warnings.append("share=true: the app is visible to every DeviceOn account, not only yours.")
-    if reboot:
-        warnings.append("reboot=true: devices restart after the install.")
 
     summary = {
         "app": {"title": app_name.strip(), "app_id": group_type, "version": dv, "type": "APP (application)",
                 "public": share},
-        "source": {
-            "winget_id": m.get("PackageIdentifier"), "winget_version": m["PackageVersion"],
-            "installer": f"{inst.get('Architecture')} {scripts.installer_type(inst)}"
-                         + (f", scope {inst.get('Scope')}" if inst.get("Scope") else ""),
-            "url": inst.get("InstallerUrl"), "sha256": str(inst["InstallerSha256"]).lower(),
-            "sha256_check": "matches the winget manifest", "signature": sig_text,
-            "license": license_text or None, "publisher": _text(m.get("Publisher"), 200) or None,
-        },
+        "source": b["source"],
         "package": {"file": built["name"], "size_mb": round(built["size"] / 1048576, 1),
                     "operating_system": f"{tag.get('title')} [{tag['tag']}]",
                     "repository": f"{stg.get('storageName')} (id {stg['id']})", "local_path": built["path"]},
@@ -573,11 +599,8 @@ async def _wait_uploaded(deps: Deps, name: str, stg_id: int, owner: int) -> dict
         await deps.sleep(3)
 
 
-async def execute(deps: Deps, params: dict) -> dict:
-    package.verify_package(params["zip_path"], params["md5"])
-    group_type = params["group_type"]
-    if not await _call("the app id check", deps.client.publish_type_valid(group_type)):
-        raise ToolError(f"app id '{group_type}' was taken in the meantime; nothing was uploaded.")
+async def _upload_and_wait(deps: Deps, params: dict) -> None:
+    """POST the package zip, then follow the server's async parse/upload to UPLOAD_END."""
     try:
         rows = await deps.client.publish_upload_package(params["stg_id"], params["zip_path"],
                                                         deps.settings.upload_timeout_sec)
@@ -590,6 +613,14 @@ async def execute(deps: Deps, params: dict) -> dict:
                            if row.get("oprtRetMsg") or row.get("retMsg") else ""))
     owner = int(row.get("pkgOwnerId") or 0)
     await _wait_uploaded(deps, params["zip_name"], params["stg_id"], owner)
+
+
+async def execute(deps: Deps, params: dict) -> dict:
+    package.verify_package(params["zip_path"], params["md5"])
+    group_type = params["group_type"]
+    if not await _call("the app id check", deps.client.publish_type_valid(group_type)):
+        raise ToolError(f"app id '{group_type}' was taken in the meantime; nothing was uploaded.")
+    await _upload_and_wait(deps, params)
 
     with open(params["icon_path"], "rb") as f:
         icon_png = f.read()
@@ -604,8 +635,9 @@ async def execute(deps: Deps, params: dict) -> dict:
         "repository_id": params["stg_id"],
     }
     if detail_ok:
-        out["next"] = (f"'{params['title']}' {params['version']} is in the App Store. To try it on a device: "
-                       f"list_installable_apps(did) then request_app_install(did, app='{group_type}').")
+        out["next"] = (f"'{params['title']}' {params['version']} is in the App Store. Offer a trial install: "
+                       f"list_trial_devices(app='{group_type}'), ask the user which device is the test machine (the "
+                       "trial installs, checks and then cleanly uninstalls), then request_trial_install.")
     else:
         out["store_entry_error"] = detail.get("oprtRetMsg") or detail.get("errorCode")
         out["next"] = ("The package is uploaded but its App Store entry (description, icon, company) was not saved; "
@@ -682,33 +714,13 @@ async def request_update_app_icon(deps: Deps, app: str, winget_id: str | None = 
                               ["Replaces the app's icon in the App Store (the other fields are sent back unchanged)."])
 
 
-def _detail_fields(detail: dict) -> dict[str, str]:
-    """The fields the Portal's Edit App Information sends, filled with the entry's current values."""
-    def joined(v) -> str:
-        return ",".join(str(x) for x in v) if isinstance(v, list) else str(v or "")
-
-    desc = str(detail.get("description") or "")
-    fields = {
-        "title": str(detail.get("title") or detail.get("groupType") or ""),
-        "description": desc, "description_short": short_description(desc),
-        "keywords": joined(detail.get("keywords")), "categories": joined(detail.get("categories")),
-        "lastupdate": str(detail.get("lastupdate") or ""),
-    }
-    if detail.get("comId") is not None:
-        fields["comId"] = str(detail["comId"])
-    if detail.get("contact_id") is not None:
-        fields["contact_id"] = str(detail["contact_id"])
-    for i in range(1, 6):   # stored as data URLs; sent back as text they are kept as they are
-        fields[f"image{i}"] = str(detail.get(f"image{i}") or "")
-    return fields
-
-
 async def execute_update_icon(deps: Deps, params: dict) -> dict:
-    detail = await _app_detail(deps, params["group_type"])
+    # PATCH package/detail is a partial update (PackageDetailBean.updatePackageDetail(.., skipNull=true)): fields
+    # not in the form stay as they are, so only the icon is sent.
     with open(params["icon_path"], "rb") as f:
         png = f.read()
     try:
-        res = await deps.client.publish_update_detail(params["stg_id"], params["group_type"], _detail_fields(detail),
+        res = await deps.client.publish_update_detail(params["stg_id"], params["group_type"], {},
                                                       ("icon.png", png, "image/png"))
     except DeviceOnError as ex:
         raise ToolError(f"the server refused the update: {ex}") from ex
@@ -716,3 +728,207 @@ async def execute_update_icon(deps: Deps, params: dict) -> dict:
         raise ToolError(f"the server refused the update: {res.get('oprtRetMsg') or res.get('errorCode')}")
     return {"status": "icon_updated", "app_id": params["group_type"]}
 
+
+# ---- new version of an app already in the App Store ------------------------------------------------
+
+VERSION_ACTION = "publish_version"
+
+
+def _pick_version_tag(tags: list[dict], platforms: list[str], os_tag: str | None, arch: str) -> dict:
+    """The OS tag for the new version: os_tag if given, else the app's current platform (by title, like the
+    Portal's Add New Version preselection) that matches the installer architecture."""
+    if os_tag:
+        return _pick_os_tag(tags, os_tag, arch)
+    current = [t for t in tags if t.get("tag") and any(p and p in str(t.get("title") or "") for p in platforms)]
+    fitting = [t for t in current if t in match_os_tags(tags, arch)] or current
+    if len(fitting) == 1:
+        return fitting[0]
+    if not fitting:
+        return _pick_os_tag(tags, None, arch)
+    raise ToolError("the app is published for several operating systems; pass os_tag, one of: "
+                    + ", ".join(f"{t.get('title')} [{t.get('tag')}]" for t in fitting) + ".")
+
+
+async def request_publish_version(
+    deps: Deps,
+    app: str,
+    winget_id: str,
+    version: str | None = None,
+    changelog: str | None = None,
+    architecture: str = "x64",
+    installer_type: str | None = None,
+    os_tag: str | None = None,
+    deviceon_version: str | None = None,
+    reboot: bool = False,
+) -> dict:
+    """Like the Portal's 'Add New Version': build the new version under the existing app id, upload it, then
+    PATCH package/detail with version + lastupdate (title, description, icon ... stay)."""
+    arch = (architecture or "x64").strip().lower()
+    group_type = app.strip()
+    stg, versions = await _app_versions(deps, group_type)
+    if stg is None:
+        raise ToolError(f"app '{group_type}' has no package in the App Store; publish it with request_publish_app "
+                        "(pass the app id, e.g. 'PuTTY', not the title).")
+    newest = versions[0]["version"] if versions else None
+
+    m = await _winget(deps).manifest(winget_id, version)
+    inst = pick_installer(m.get("Installers") or [], arch, installer_type)
+    dv = package.normalize_version(deviceon_version or m["PackageVersion"])
+    if any(v["version"] == dv for v in versions):
+        raise ToolError(f"version {dv} of '{group_type}' is already in the App Store. To replace it, delete that "
+                        "version first (request_delete_app with version).")
+    if newest and version_key(dv) <= version_key(newest):
+        raise ToolError(f"version {dv} is not newer than the newest published version {newest}; devices would not "
+                        "see it as an update. Pass a newer version (or deviceon_version).")
+
+    try:
+        detail = await deps.client.publish_app_detail(group_type)
+    except DeviceOnError:
+        detail = {}
+    platforms = [str(p) for p in (detail.get("platforms") or versions[0].get("platforms") or [])]
+    tags = await _call("the operating systems", deps.client.publish_os_tags())
+    tag = _pick_version_tag(tags, platforms, os_tag, arch)
+
+    b = await _build_from_winget(deps, m, inst, group_type, dv, tag, changelog, reboot)
+    built = b["built"]
+    title = str(detail.get("title") or group_type)
+    summary = {
+        "app": {"title": title, "app_id": group_type, "version": f"{newest} -> {dv}" if newest else dv},
+        "source": b["source"],
+        "package": {"file": built["name"], "size_mb": round(built["size"] / 1048576, 1),
+                    "operating_system": f"{tag.get('title')} [{tag['tag']}]",
+                    "repository": f"{stg.get('stgName') or ''} (id {stg['stgId']})".strip(),
+                    "local_path": built["path"]},
+        "changelog": _text(b["changelog"], 300),
+        "keeps": "title, description, categories, keywords, company, support contact, icon, screenshots",
+        "scripts": b["texts"],
+    }
+    params = {"stg_id": stg["stgId"], "zip_path": built["path"], "zip_name": built["name"], "md5": built["md5"],
+              "group_type": group_type, "version": dv, "title": title}
+    return await issue_action(deps, VERSION_ACTION, params, summary, b["warnings"], auto_ok=False)
+
+
+async def execute_version(deps: Deps, params: dict) -> dict:
+    package.verify_package(params["zip_path"], params["md5"])
+    _stg, versions = await _app_versions(deps, params["group_type"])
+    if any(v["version"] == params["version"] for v in versions):
+        raise ToolError(f"version {params['version']} was published in the meantime; nothing was uploaded.")
+    await _upload_and_wait(deps, params)
+    fields = {"version": params["version"], "lastupdate": datetime.now().strftime("%m/%d/%Y")}
+    try:
+        res = await deps.client.publish_update_detail(params["stg_id"], params["group_type"], fields, None)
+        ok = str(res.get("errorCode") or "").upper() == "SUCCESS"
+        err = res.get("oprtRetMsg") or res.get("errorCode")
+    except DeviceOnError as ex:
+        ok, err = False, str(ex)
+    out = {"status": "version_published", "app_id": params["group_type"], "version": params["version"],
+           "package": params["zip_name"],
+           "next": (f"Offer a trial install first: list_trial_devices(app='{params['group_type']}'), ask which "
+                    "device is the test machine (installs, checks, cleanly uninstalls), request_trial_install. "
+                    f"Devices with '{params['title']}' installed now see {params['version']} as an update "
+                    "(list_ota_candidates / check_ota_readiness -> request_ota_install).")}
+    if not ok:
+        out["store_entry_error"] = (f"the package is uploaded, but the App Store entry still shows the old version "
+                                    f"({err}); set it with the Portal's 'Edit App Information'.")
+    return out
+
+
+# ---- versions and deletion ------------------------------------------------------------------------
+
+DELETE_ACTION = "delete_app"
+
+
+async def list_app_versions(deps: Deps, app: str) -> dict:
+    group_type = app.strip()
+    stg, versions = await _app_versions(deps, group_type)
+    if stg is None:
+        raise ToolError(f"app '{group_type}' has no package in the App Store (pass the app id, e.g. 'PuTTY').")
+    pkgs = await _call("the app's packages", deps.client.publish_packages_by_type(stg["stgId"], group_type))
+    by_version: dict[str, list[str]] = {}
+    for p in pkgs:
+        name, ver = p.get("pkgName"), p.get("pkgVersion") or p.get("version")
+        if name and ver:
+            by_version.setdefault(str(ver), []).append(str(name))
+    return {"app_id": group_type, "repository_id": stg["stgId"],
+            "versions": [{"version": v["version"], "platforms": v.get("platforms") or [],
+                          "packages": by_version.get(v["version"], [])} for v in versions],
+            "notes": ["Delete one version with request_delete_app(app, version); the whole app without version."]}
+
+
+async def request_delete_app(deps: Deps, app: str, version: str | None = None) -> dict:
+    group_type = app.strip()
+    stg, versions = await _app_versions(deps, group_type)
+    if stg is None:
+        raise ToolError(f"app '{group_type}' has no package in the App Store (pass the app id, e.g. 'PuTTY').")
+    stg_id = stg["stgId"]
+    warnings = []
+    if version:
+        v = version.strip()
+        if not any(x["version"] == v for x in versions):
+            raise ToolError(f"'{group_type}' has no version {v}. Versions: "
+                            + ", ".join(x["version"] for x in versions) + ".")
+        pkgs = await _call("the app's packages", deps.client.publish_packages_by_type(stg_id, group_type))
+        names = sorted({str(p["pkgName"]) for p in pkgs
+                        if p.get("pkgName") and str(p.get("pkgVersion") or p.get("version")) == v})
+        if not names:
+            raise ToolError(f"cannot find the package files of {group_type} {v}; delete it in the Portal.")
+        what = f"version {v} of {group_type} ({len(names)} package{'s' if len(names) > 1 else ''})"
+        if len(versions) == 1:
+            warnings.append("this is the only version: the app disappears from the App Store.")
+        elif v == versions[0]["version"]:
+            warnings.append(f"this is the newest version; {versions[1]['version']} becomes the newest.")
+    else:
+        names = []
+        what = f"the whole app {group_type} (all {len(versions)} version{'s' if len(versions) > 1 else ''}: " \
+               + ", ".join(x["version"] for x in versions) + ")"
+        warnings.append("the app disappears from the App Store; publishing it again starts from request_publish_app.")
+    try:
+        sched = await deps.client.publish_schedule_count(group_type)
+    except DeviceOnError:
+        sched = None
+    if sched:
+        warnings.append(f"{sched} OTA schedule(s) use this app; they will fail once the package is gone.")
+    warnings.append("Devices that already installed it keep it; removing it from them is request_app_uninstall.")
+    summary = {"delete": what, "repository_id": stg_id, "packages": names or None}
+    params = {"group_type": group_type, "stg_id": stg_id, "version": version.strip() if version else None,
+              "names": names}
+    return await issue_action(deps, DELETE_ACTION, params, summary, warnings, auto_ok=False)
+
+
+async def execute_delete(deps: Deps, params: dict) -> dict:
+    group_type, stg_id, names = params["group_type"], params["stg_id"], params["names"]
+    try:
+        if names:
+            await deps.client.publish_delete_packages(stg_id, names)
+        else:
+            await deps.client.publish_delete_app(stg_id, group_type)
+    except DeviceOnError as ex:
+        raise ToolError(f"the server refused the delete: {ex}") from ex
+
+    deadline = deps.now_ms() + 120_000
+    while True:
+        try:
+            rows = (await deps.client.publish_delete_status_names(stg_id, names) if names
+                    else await deps.client.publish_delete_status_type(stg_id, group_type))
+        except DeviceOnError as ex:
+            log.info("delete status failed: %s", ex)
+            rows = []
+        bad = [r for r in rows if str(r.get("status") or "").upper() == "DELETE_END"
+               and str(r.get("errorCode") or "").upper() not in ("SUCCESS", "")]
+        if bad:
+            raise ToolError("the server could not delete: " + "; ".join(
+                f"{r.get('pkgName') or r.get('pkgType')}: {r.get('errorMessage') or r.get('errorCode')}" for r in bad))
+        if rows and all(str(r.get("status") or "").upper() == "DELETE_END" for r in rows):
+            break
+        if deps.now_ms() >= deadline:
+            raise ToolError("the delete did not finish within 2 minutes; check App management in the Portal.")
+        await deps.sleep(2)
+
+    # The by-type status reports success when the account owns no package of the app, so check what is left.
+    _stg, left = await _app_versions(deps, group_type)
+    remaining = [v["version"] for v in left if not params["version"] or v["version"] == params["version"]]
+    if remaining:
+        raise ToolError(f"the server reported success but {group_type} still has version(s) "
+                        f"{', '.join(remaining)} (owned by another account?). Check it in the Portal.")
+    return {"status": "deleted", "app_id": group_type, "version": params["version"] or "all",
+            "remaining_versions": [v["version"] for v in left]}

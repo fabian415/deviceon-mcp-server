@@ -325,7 +325,7 @@ async def diagnose_ota_failure(deps: Deps, did: int, days: int = 30, pkg_name: s
     end = datetime.fromtimestamp(deps.now_ms() / 1000, tz=timezone.utc) + timedelta(minutes=1)
     try:
         data = await deps.client.ota_device_summary(aid, end - timedelta(days=days), end, obtain_cnt=50)
-        jobs = [history_item(e) for e in (data or {}).get("e") or [] if isinstance(e, dict)]
+        jobs = [history_item(e, deps.now_ms()) for e in (data or {}).get("e") or [] if isinstance(e, dict)]
         jobs = [j for j in jobs if wanted(j.get("package"))]
         for i, j in enumerate(jobs):   # newest first
             if j["result"] in ("failed", "not_started"):

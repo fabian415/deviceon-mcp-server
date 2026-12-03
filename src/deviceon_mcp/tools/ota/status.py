@@ -15,6 +15,7 @@ Data sources (WebApp com.rest.ota / DeviceGroupMgmt, read 2026-12):
 from __future__ import annotations
 
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -29,6 +30,12 @@ from .device_image import read_os_image
 MAX_GROUPS = 50
 _ORDINALS = {name: i for i, name in enumerate(codes.ERROR_CODES)}   # Java enum declaration order
 # EStatusCode values that mean a job is still running (DeviceUpgradeStatusBean's "doing" filter).
+# Shown for jobs DeviceOn lists as 'Deploying' (WAIT_RESULT). The Worker unlocks the device and updates the
+# installed list synchronously, but the result event goes through the message queue to the event store
+# (EventManager.insertEvent -> sendRequest), so right after the unlock the job briefly has no result.
+RESULT_PENDING_NOTE = ("DeviceOn has no result for this job yet ('Deploying'). The result event is written "
+                       "asynchronously, a few seconds to a minute after the device is unlocked; if no OTA job is "
+                       "running any more, check again shortly. It is not a failure by itself.")
 RUNNING = {"IN_DOWNLOAD_QUEUE", "DOWNLOAD_START", "DOWNLOADING", "IN_DEPLOY_QUEUE", "DEPLOY_START",
            "DEPLOYING", "IN_UNINSTALL_QUEUE", "UNINSTALL_START", "UNINSTALLING"}
 
@@ -337,14 +344,29 @@ def _parse_error_msg(text: Any) -> dict | None:
     return best
 
 
-def history_item(e: dict) -> dict:
+# A job counts as finished only with one of these results; anything else (no result event yet) is still open.
+FINAL_RESULTS = {"success", "failed", "already_installed", "not_started"}
+NO_RESULT_LOST_MS = 24 * 3600_000
+
+
+def history_item(e: dict, now_ms: int | None = None) -> dict:
     name = e.get("errorCode") or None
     msg = e.get("errorMsg")
     parsed = _parse_error_msg(msg)
     if name == "SUCCESS":
         result = "success"
     elif name == "WAIT_RESULT":
-        result = "no_result_yet" if "DEPLOYING" in str(msg or "") else "no_result_recorded"
+        # No result event matched the job (InformationsFromDB.setOtaResultInfoNoEventLog). The server writes
+        # '#TK#DEPLOYING#TK#' up to 24 h after the start and '#TK#RECORD IS NOT EXIST#TK#' after that, but the REST
+        # filter (ResponseMsgFilter) translates #TK# tokens ('Deploying', or the client's language), so the text is
+        # not reliable: decide by the job's age.
+        ts = e.get("otaTs")
+        now = now_ms if now_ms is not None else int(time.time() * 1000)
+        if isinstance(ts, (int, float)):
+            lost = now - ts > NO_RESULT_LOST_MS
+        else:
+            lost = "record is not exist" in str(msg or "").lower()
+        result = "no_result_recorded" if lost else "no_result_yet"
     elif name in ("DOWNLOAD_FAILED", "DEPLOY_FAILED", "UNINSTALL_FAILED", "FAILED"):
         result = "failed"
     elif name == "PACKAGE_EXIST":
@@ -360,6 +382,10 @@ def history_item(e: dict) -> dict:
         "package": e.get("pkgName") or " ".join(x for x in (e.get("pkgGroup"), e.get("pkgVer")) if x) or None,
         "result": result,
     }
+    if result == "no_result_yet":
+        item["note"] = RESULT_PENDING_NOTE
+    elif result == "no_result_recorded":
+        item["note"] = "No result was ever recorded for this job (over 24 h old): the agent's report was lost."
     err = (parsed or {}).get("error") or codes.lookup(name)
     if result not in ("success", "no_result_yet", "no_result_recorded") and err:
         item["error"] = err
@@ -430,7 +456,7 @@ async def get_ota_status(deps: Deps, did: int, history_days: int = 7) -> dict:
     history: list[dict] | None = None
     try:
         data = await deps.client.ota_device_summary(aid, end - timedelta(days=history_days), end)
-        history = [history_item(e) for e in (data or {}).get("e") or [] if isinstance(e, dict)]
+        history = [history_item(e, deps.now_ms()) for e in (data or {}).get("e") or [] if isinstance(e, dict)]
         if (data or {}).get("total", 0) > len(history):
             notes.append(f"{data['total'] - len(history)} older OTA jobs in the window are not shown.")
         out["history_source"] = "ota_jobs"
@@ -468,7 +494,7 @@ async def get_ota_batch_result(deps: Deps, session_id: int, failed_only: bool = 
     devices = []
     by_reason: dict[str, int] = {}
     for r in rows:
-        item = history_item(r)
+        item = history_item(r, deps.now_ms())
         item.pop("session_id", None)
         item = {"agent_id": r.get("devId"), "name": r.get("devName"), "agent_version": r.get("agentVer"), **item}
         reason = (item.get("error") or {}).get("name") or item["result"]
@@ -518,16 +544,19 @@ async def _newest_job(deps: Deps, aid: str, since_ms: int, pkg_name: str | None)
         ts = e.get("otaTs")
         if isinstance(ts, (int, float)) and ts < since_ms:
             continue
-        return history_item(e)
+        return history_item(e, deps.now_ms())
     return None
 
 
 async def wait_for_ota_completion(deps: Deps, did: int, pkg_name: str | None = None, timeout_sec: int = 1800,
-                                  poll_sec: int = 15, progress=None) -> dict:
+                                  poll_sec: int = 15, progress=None, since_ms: int | None = None) -> dict:
+    """since_ms: only jobs that started at/after this time count (default: the last 10 minutes). A caller that
+    runs install and then uninstall of the same package passes the uninstall's start, so the install's result
+    is not taken for the uninstall's."""
     timeout_sec = max(30, min(timeout_sec, 3600))
     poll_sec = max(5, min(poll_sec, 120))
     start = deps.now_ms()
-    since = start - WAIT_LOOKBACK_MS
+    since = start - WAIT_LOOKBACK_MS if since_ms is None else since_ms
     dev = await get_device_checked(deps, did)
     aid = agent_id(dev)
     seen: list[dict] = []        # distinct (status, percent) steps, for the report
@@ -563,7 +592,7 @@ async def wait_for_ota_completion(deps: Deps, did: int, pkg_name: str | None = N
         elif running == []:
             idle_since = waited if idle_since is None else idle_since
             job = await _newest_job(deps, aid, since, pkg_name)
-            if job and job.get("result") != "no_result_yet":
+            if job and job.get("result") in FINAL_RESULTS:
                 ok = job.get("result") in ("success", "already_installed")
                 nxt = ("Done." if ok and dev.get("connected") else
                        "Installed; the device is still offline (restarting?). Call wait_for_device_online(did, "
@@ -577,10 +606,14 @@ async def wait_for_ota_completion(deps: Deps, did: int, pkg_name: str | None = N
                     return report("not_found", finished=False,
                                   next_step="No OTA job for this device/package is running or ended in the last "
                                             "10 minutes. Check get_ota_status(did).")
-                return report("no_result_recorded", finished=True, last_progress=last,
+                return report("no_result_recorded", finished=True, last_progress=last, note=RESULT_PENDING_NOTE,
                               next_step="The job is no longer running but no result was recorded yet; check "
                                         "get_ota_status(did) in a few minutes.")
         if waited >= timeout_sec:
+            if running == [] and idle_since is not None and dev.get("connected"):
+                return report("result_pending", finished=True, last_progress=last, note=RESULT_PENDING_NOTE,
+                              next_step="The job is no longer running; its result is not recorded yet. Call "
+                                        "wait_for_ota_completion or get_ota_status(did) again in a minute.")
             return report("timeout", finished=False, last_progress=last,
                           next_step="Still running. Call wait_for_ota_completion again to keep waiting, or "
                                     "get_ota_status(did).")

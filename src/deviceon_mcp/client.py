@@ -581,6 +581,46 @@ class DeviceOnClient:
         return await self._request("PATCH", "/packagecontrol/package/detail",
                                    params={"stgId": stg_id, "groupType": group_type}, files=parts) or {}
 
+    async def publish_packages_by_type(self, stg_id: int, group_type: str) -> list[dict]:
+        """GET /packagecontrol/bytype/package?type=&stgId=: the package files of an app (Portal: Version History)
+        -> [PackageInfo: pkgName, pkgType, pkgVersion, ...]."""
+        params = {"type": group_type, "stgId": stg_id, "startIndex": 0, "obtainCnt": 200}
+        return self._coat(await self._request("GET", "/packagecontrol/bytype/package", params=params))
+
+    async def publish_schedule_count(self, group_type: str) -> int:
+        """GET /schedulecontrol/schedule/cnt?groupType=: OTA schedules that use an app (the Portal warns before a
+        delete) -> totalCnt."""
+        data = await self._request("GET", "/schedulecontrol/schedule/cnt", params={"groupType": group_type}) or {}
+        return int(data.get("totalCnt") or 0)
+
+    async def publish_delete_app(self, stg_id: int, group_type: str) -> list[dict]:
+        """DELETE /packagecontrol/bytype/package?stgId=&groupType=: delete every package of an app the account owns
+        in that storage (Portal: delete app). Asynchronous: follow publish_delete_status_type."""
+        data = await self._request("DELETE", "/packagecontrol/bytype/package",
+                                   params={"stgId": stg_id, "groupType": group_type})
+        return self._coat(data)
+
+    async def publish_delete_packages(self, stg_id: int, names: list[str]) -> list[dict]:
+        """DELETE /packagecontrol/cluster/package?stgId=&names=..: delete package files (Portal: delete version).
+        Asynchronous: follow publish_delete_status_names."""
+        data = await self._request("DELETE", "/packagecontrol/cluster/package",
+                                   params=[("stgId", stg_id)] + [("names", n) for n in names])
+        return self._coat(data)
+
+    async def publish_delete_status_type(self, stg_id: int, group_type: str) -> list[dict]:
+        """GET /packagecontrol/bytype/package/deletestatus -> [{pkgType, status (DELETE_START/DELETE_END),
+        errorCode, errorMessage}]; DELETE_END + SUCCESS also when the account owns no package of the app."""
+        data = await self._request("GET", "/packagecontrol/bytype/package/deletestatus",
+                                   params={"stgId": stg_id, "type": group_type}, headers=self._OTA_HEADERS)
+        return self._coat(data)
+
+    async def publish_delete_status_names(self, stg_id: int, names: list[str]) -> list[dict]:
+        """GET /packagecontrol/cluster/package/deletestatus -> [{pkgName, status, errorCode, errorMessage}]."""
+        data = await self._request("GET", "/packagecontrol/cluster/package/deletestatus",
+                                   params=[("stgId", stg_id)] + [("names", n) for n in names],
+                                   headers=self._OTA_HEADERS)
+        return self._coat(data)
+
     async def ota_device_schedules(self, agent_id: str) -> list[dict]:
         """GET /schedulecontrol/somedevice/schedule: OTA schedules that apply to one device (own and group ones)."""
         data = await self._request("GET", "/schedulecontrol/somedevice/schedule", params={"agentId": agent_id})

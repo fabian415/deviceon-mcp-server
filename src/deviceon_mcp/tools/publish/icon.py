@@ -1,21 +1,30 @@
 """App icon for the App Store entry, as PNG (128-256 px, well under the Portal's 1 MB limit).
 
+The goal is the application's own icon, not the installer's: an exe installer usually carries the setup tool's icon
+(Inno Setup's arrow-into-tray, NSIS's box), and some MSIs store the installer icon as their ARP icon (PuTTY).
 find_icon tries, in order:
 1. the winget manifest's Icons (IconUrl on the winget CDN, checked against IconSha256),
-2. the icon inside the installer: an MSI's Icon table (streams 'Icon.<name>', .ico or an icon-only PE file; the
-   one Programs and Features shows), or the .exe's RT_GROUP_ICON resource (pefile),
-3. the app's website (PackageUrl, then PublisherUrl): <link rel="apple-touch-icon"/"icon"> and /favicon.ico;
-   also tried when the installer icon is smaller than 64 px, and the larger one wins,
-4. a placeholder like the Portal draws one: a coloured app window with the app name's first letter.
-Icons smaller than 128 px are scaled up by a whole factor (nearest neighbour, so pixel icons stay sharp).
+2. the Chocolatey community package's IconUrl (curated app icons). A package is used only when its title equals
+   the winget PackageName and, when both have one, its ProjectUrl is on the same domain as the winget
+   PackageUrl/PublisherUrl, so a similarly named app (Notepad2 for Notepad++) is not taken,
+3. the app's website (PackageUrl, then PublisherUrl): <link rel="apple-touch-icon"/"icon">, /favicon.ico, if
+   at least 128 px,
+4. the icon inside the installer: an MSI's Icon table (streams 'Icon.<name>', .ico or an icon-only PE file), or
+   the .exe's RT_GROUP_ICON resource (pefile),
+5. the largest of the smaller icons found above,
+6. a placeholder like the Portal draws one: a coloured app window with the app name's first letter.
+SVG icons are skipped (Pillow cannot render them). Icons smaller than 128 px are scaled up by a whole factor
+(nearest neighbour, so pixel icons stay sharp).
 """
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import html
 import io
 import logging
+import re
 import struct
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlparse
@@ -277,7 +286,55 @@ async def from_website(web, urls: list) -> tuple[bytes, str] | None:
     return None
 
 
+CHOCO_SEARCH = "https://community.chocolatey.org/api/v2/Search()"
 GOOD_PX = 64
+BIG_PX = 128
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"[^a-z0-9+]", "", str(text or "").lower())
+
+
+def _domain(url: str) -> str:
+    host = urlparse(str(url or "")).netloc.lower().split(":")[0]
+    return host[4:] if host.startswith("www.") else host
+
+
+async def from_chocolatey(web, manifest: dict) -> tuple[bytes, str] | None:
+    """IconUrl of the Chocolatey package that is the same app (same title, same project domain)."""
+    name = _norm(manifest.get("PackageName"))
+    if not name:
+        return None
+    domains = {_domain(manifest.get(k)) for k in ("PackageUrl", "PublisherUrl")} - {""}
+    terms = [t for t in dict.fromkeys([manifest.get("Moniker"), manifest.get("PackageName")]) if t]
+    seen: set[str] = set()
+    for term in terms:
+        try:
+            resp = await web.get(CHOCO_SEARCH, timeout=20, params={
+                "searchTerm": f"'{term}'", "targetFramework": "''", "includePrerelease": "false", "$top": "10"})
+        except Exception as ex:
+            log.info("chocolatey search failed: %s", ex)
+            return None
+        if resp.status_code != 200:
+            return None
+        for entry in re.findall(r"<entry>(.*?)</entry>", resp.text, re.S):
+            def field(tag: str) -> str:
+                m = re.search(rf"<d:{tag}[^>]*>(.*?)</d:{tag}>", entry, re.S)
+                return html.unescape(m.group(1)).strip() if m else ""
+
+            title, icon_url, project = field("Title"), field("IconUrl"), field("ProjectUrl")
+            if _norm(title) != name or not icon_url.startswith(("https://", "http://")) or icon_url in seen:
+                continue
+            if domains and project and _domain(project) not in domains:
+                continue
+            seen.add(icon_url)
+            if icon_url.lower().split("?")[0].endswith(".svg"):
+                continue
+            got = await _fetch(web, icon_url, 2 * 1024 * 1024)
+            png = to_png(got.content) if got is not None else None
+            if png:
+                return png, "chocolatey package"
+    return None
 
 
 async def find_icon(web, manifest: dict, installer_path: str | None, app_name: str) -> tuple[bytes, str]:
@@ -285,15 +342,24 @@ async def find_icon(web, manifest: dict, installer_path: str | None, app_name: s
     got = await from_winget(web, manifest.get("Icons"))
     if got:
         return upscale(got[0]), got[1]
-    best = None
+    found: list[tuple[bytes, str]] = []
+    choco = await from_chocolatey(web, manifest)
+    if choco and px(choco[0]) >= GOOD_PX:
+        return upscale(choco[0]), choco[1]
+    if choco:
+        found.append(choco)
+    site = await from_website(web, [manifest.get("PackageUrl"), manifest.get("PublisherUrl")])
+    if site and px(site[0]) >= BIG_PX:
+        return upscale(site[0]), site[1]
+    if site:
+        found.append(site)
     inst = await asyncio.to_thread(from_installer, installer_path)
+    if inst and px(inst) >= GOOD_PX:
+        return upscale(inst), "installer"
     if inst:
-        best = (inst, "installer")
-    if best is None or px(best[0]) < GOOD_PX:
-        site = await from_website(web, [manifest.get("PackageUrl"), manifest.get("PublisherUrl")])
-        if site and (best is None or px(site[0]) > px(best[0])):
-            best = site
-    if best:
+        found.append((inst, "installer"))
+    if found:
+        best = max(found, key=lambda f: px(f[0]))
         return upscale(best[0]), best[1]
     return placeholder(app_name), "placeholder (first letter)"
 

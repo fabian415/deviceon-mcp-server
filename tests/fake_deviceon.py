@@ -175,6 +175,11 @@ class FakeDeviceOn:
         self.pub_details: list[dict] = []          # multipart parts of POST package/detail
         self.pub_apps: dict[str, dict] = {}        # groupType -> PackageAppInfo (GET package/app)
         self.pub_patches: list[tuple[dict, dict]] = []   # (query, multipart parts) of PATCH package/detail
+        self.pub_pkgs: dict[str, list[dict]] = {}   # groupType -> package files (bytype/package: pkgName, pkgVersion)
+        self.pub_schedules: dict[str, int] = {}     # groupType -> OTA schedule count
+        self.pub_deletes: list[tuple[str, dict]] = []    # (path, params) of DELETE requests
+        self.pub_delete_ignored = False            # server answers success but deletes nothing (other owner)
+        self.pub_delete_status_calls = 0
 
     # -- simulated signal -----------------------------------------------
     def alive(self) -> bool:
@@ -526,6 +531,36 @@ class FakeDeviceOn:
                 row = {"status": status, "errorCode": "SUCCESS"}
             return coat([{"pkgName": up["name"], "pkgOwnerId": 77, "totalSize": len(up["content"]),
                           "transferedSize": len(up["content"]), **row}])
+        if m == "GET" and path == "/rmm/packagecontrol/bytype/package":
+            rows = self.pub_pkgs.get(q.get("type"), [])
+            return httpx.Response(200, json={"e": rows, "totalCnt": len(rows), "startIndex": 0})
+        if m == "GET" and path == "/rmm/schedulecontrol/schedule/cnt":
+            return httpx.Response(200, json={"totalCnt": self.pub_schedules.get(q.get("groupType"), 0)})
+        if m == "DELETE" and path in ("/rmm/packagecontrol/bytype/package", "/rmm/packagecontrol/cluster/package"):
+            params = {k: req.url.params.get_list(k) for k in req.url.params.keys()}
+            self.pub_deletes.append((path, params))
+            if not self.pub_delete_ignored:
+                if path.endswith("bytype/package"):
+                    for gt in params["groupType"]:
+                        self.pub_pkgs.pop(gt, None)
+                        self.ota_app_storages.pop(gt, None)
+                else:
+                    for gt, pkgs in self.pub_pkgs.items():
+                        gone = {p["pkgVersion"] for p in pkgs if p["pkgName"] in params["names"]}
+                        self.pub_pkgs[gt] = [p for p in pkgs if p["pkgName"] not in params["names"]]
+                        for key in [k for k in self.ota_app_versions if k[1] == gt]:
+                            self.ota_app_versions[key] = [v for v in self.ota_app_versions[key]
+                                                          if v["version"] not in gone]
+                        if not self.pub_pkgs[gt]:
+                            self.ota_app_storages.pop(gt, None)
+            return coat([{"name": n, "errorCode": "SUCCESS"} for n in params.get("names", params.get("groupType", []))])
+        if m == "GET" and path in ("/rmm/packagecontrol/bytype/package/deletestatus",
+                                   "/rmm/packagecontrol/cluster/package/deletestatus"):
+            self.pub_delete_status_calls += 1
+            status = "DELETE_START" if self.pub_delete_status_calls == 1 else "DELETE_END"
+            keys = req.url.params.get_list("names") or req.url.params.get_list("type")
+            key = "pkgName" if path.startswith("/rmm/packagecontrol/cluster") else "pkgType"
+            return coat([{key: k, "status": status, "errorCode": "SUCCESS", "errorMessage": "Success"} for k in keys])
         if m == "GET" and path == "/rmm/packagecontrol/package/app":
             app = self.pub_apps.get(q.get("groupType"))
             if app is None:

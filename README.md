@@ -56,6 +56,11 @@ AI Agent (OpenClaw)  ──MCP──▶  DeviceOn MCP Server  ──REST /rmm/v1
 | ota_publish | `list_publish_options`（Portal「新增應用程式」的選項：儲存庫、作業系統、分類、提供者、技術支援） | 讀 | `GET /storagemanager/storages`、`/otadevicemanager/tagDevice`、`/packagecontrol/cluster/package/category`、`/cluster/package/company`、`/contact` |
 | ota_publish | `request_publish_app`（下載安裝檔、驗 SHA-256 與簽章、產生安裝／解除安裝腳本、組套件；一律人工確認） | 讀（只發 token；會下載安裝檔） | 確認後 `POST /packagecontrol/package` → 輪詢 `byname/package/uploadstatus` → `POST /packagecontrol/package/detail` |
 | ota_publish | `request_update_app_icon`（替已上架的 app 換 icon：winget manifest／安裝檔／官網，或指定圖片網址） | 讀（只發 token） | `GET /packagecontrol/package/app` + `package/latest/storageinfo` → 確認後 `PATCH /packagecontrol/package/detail`（其他欄位原值送回） |
+| ota_publish | `request_publish_version`（已上架的 app 上架新版本，如 Portal「新增版本」；一律人工確認） | 讀（只發 token；會下載安裝檔） | 確認後 `POST /packagecontrol/package` → 輪詢 uploadstatus → `PATCH /packagecontrol/package/detail`（只送 `version`、`lastupdate`） |
+| ota_publish | `list_app_versions`（app 的版本、平台、套件檔名，如 Portal「版本歷史」） | 讀 | `package/latest/storageinfo`、`stg/{stgId}/version`、`GET /packagecontrol/bytype/package?type=` |
+| ota_publish | `request_delete_app`（刪除整個 app 或某個版本；一律人工確認） | 讀（只發 token） | 確認後 `DELETE /packagecontrol/bytype/package` 或 `/cluster/package` → 輪詢 deletestatus → 再查版本確認 |
+| ota_publish（＋ota_control） | `list_trial_devices`（可當測試機的裝置：在線、作業系統相符、還沒裝這個 app） | 讀 | `otadevicemanager/group/{gid}/devices/caninstall`（`groupType` + `version`）+ 各裝置的 `packagecontrol/device/packages/install` |
+| ota_publish（＋ota_control） | `request_trial_install`（在一台測試機上安裝 → 檢查 → 解除安裝 → 檢查；一律人工確認） | 讀（只發 token） | 先跑 `check_ota_readiness` → 確認後 `POST /upgradecontrol/devgroup/upgrader` → 等結果 → `DELETE /upgradecontrol/upgrader` → 等結果 |
 | （自動） | `confirm_action` | **寫（破壞性）** | 執行任何 `request_*` 準備好的動作（包括 kill） |
 
 - `diagnose` 是**純唯讀**；所有會改變裝置的動作（包括 kill）都在 `control`／`remote`，一律經過 `confirm_action`。只開 `common,diagnose` 的部署不能 kill。
@@ -179,6 +184,12 @@ AI Agent (OpenClaw)  ──MCP──▶  DeviceOn MCP Server  ──REST /rmm/v1
     - 裝置離線、被鎖或已有 OTA 在跑時直接拒絕。
     - **一律人工確認**：`DEVICEON_AUTO_CONFIRM` 包含 `app_uninstall` 也不會自動執行。
   - **失敗後重試**：用同一個 `pkg_name` 再呼叫一次 `request_ota_install` 即可，因為舊版還在，套件仍會被列為可更新。`diagnose_ota_failure` 在 `ota_control` 開啟時會直接建議這麼做。
+- **「Deploying」（`WAIT_RESULT`）通常只是結果還沒寫進去**：工作摘要的結果是從 OTA 事件推導的（`InformationsFromDB.setOTADeviceInfoFromEvent`），找不到這個 session 的事件就顯示 `#TK#DEPLOYING#TK#`（超過 24 小時改成 `RECORD IS NOT EXIST`）。Worker 會**同步**解除裝置的鎖、更新已安裝清單，但結果事件是經訊息佇列**非同步**寫進事件資料庫（`EventManager.insertEvent` → `sendRequest`），所以裝置一解鎖就查，常會看到「Deploying」，稍後就變成結果（實例：session 1950 的解除安裝，事件時間是開始後 3.2 秒，但 23 秒時查仍是 Deploying，之後變 SUCCESS）。工具的處理方式：
+  - **用工作的開始時間判斷，不看訊息文字**：REST 回應裡的 `#TK#…#TK#` 會被 `ResponseMsgFilter` 翻譯（API 實際回 `Deploying`，依語系也可能是中文），早期用大小寫敏感的 `"DEPLOYING"` 比對，永遠比對不到，結果每個還在等結果的工作都被當成「結果遺失」，`wait_for_ota_completion` 會立刻結束（實例：Sublime Text 4 的試裝，工具 1 秒就判定安裝失敗，裝置其實還在下載，進度 55%）。現在 24 小時內一律算「還在等」，而且只有 success／failed／already_installed／not_started 才算最終結果。
+  - OTA 歷史裡這種工作會附上 `note` 說明，不當成失敗。
+  - `wait_for_ota_completion` 在工作結束後最多再等 120 秒結果；逾時時如果工作已經不在執行，回傳 `result_pending`（而不是誤導的「Still running」）。
+  - 試裝：安裝結果還沒寫入，但已安裝清單有這個版本，視為安裝成功；**解除安裝結果還沒寫入則回報 `uninstall_result_pending`**，不用已安裝清單判斷，因為解除安裝失敗時 DeviceOn 也會把 app 從清單移除（session 1938）。
+  - 超過 24 小時仍沒有結果的工作，才是 agent 的回報真的遺失了，要看 agent 的 log。
 - 錯誤碼表 [codes_data.py](src/deviceon_mcp/tools/ota/codes_data.py) 由 `EErrorCode.java` 產生，Java 端新增錯誤碼時要重新產生：`python scripts/gen_ota_codes.py ../OTALib/Modules/Include/src/com/advantech/ota/inc/EErrorCode.java`。
 - 下載前預檢查的結果（commit 4e81a202c，`DeployPreCheck_`）只存在 Worker 的記憶體裡，REST 讀不到。
 
@@ -206,17 +217,53 @@ AI Agent (OpenClaw)  ──MCP──▶  DeviceOn MCP Server  ──REST /rmm/v1
   - zip 裡是 `<app id>/安裝檔與腳本` 和 `Deploy.xml`（`DeployFileName`、`RemoveFileName`、`RebootFlag`）。
   - **zip comment**（不是檔案）放 `PackageDescription` XML：`PackageType` 為 `<app id>(<tag>)`、Version、Tags、Platform（作業系統名稱）、Description（更新日誌）、`FeatureTags=removeFile`。
   - 檔名必須等於 `<PackageType>-v<Version>-<整個 zip 的 md5 小寫>.zip`，Tags 要排序，版本要 3–4 段數字（`26.06` 會補成 `26.06.0`，`1.2.3-beta` 會被拒絕，可用 `deviceon_version` 覆寫）。
-  - app id 和 Portal 一樣取 app 名稱裡的英文字母和數字（`Notepad++` → `Notepad`），先用 `typeValid` 確認還沒被用過。
-- **icon**（依序找，找到就用）：winget manifest 的 Icons（驗 `IconSha256`）→ **安裝檔裡的圖示**：MSI 讀 `Icon` 表（olefile 解 `Icon.<名稱>` stream，內容是 .ico 或只含圖示的 PE 檔，就是「程式和功能」顯示的那個），exe 讀 `RT_GROUP_ICON` 資源（pefile）→ **官網**（`PackageUrl`、`PublisherUrl` 的 `<link rel="apple-touch-icon"/"icon">` 和 `/favicon.ico`，不支援 SVG；安裝檔的圖示小於 64 px 時也會再找官網，取大的）→ 跟 Portal 一樣畫字母佔位圖。一律轉成 PNG；小於 128 px 的用最近鄰整數倍放大，避免在 Portal 上糊掉。摘要會寫出來源和尺寸，以及本機的 `icon_path` 方便先看。
-  - 實例：PuTTY、Everything 的 winget manifest 都沒有 Icons，安裝檔又是 MSI，第一版只能用佔位圖；現在 Everything 取到 MSI 裡 256 px 的圖示，PuTTY 取到 48 px（MSI 裡存的是安裝程式圖示，不是主程式的圖示，主程式的在 cab 壓縮檔裡）。
-  - **已上架 app 換 icon**：`request_update_app_icon(app, winget_id | image_url)` → 確認 → `confirm_action`。後端的 `PATCH /packagecontrol/package/detail` **不是部分更新**（`setPackageDetailByForm` 會用表單值覆寫標題、描述、分類、關鍵字、技術支援、截圖、lastupdate，沒帶的變 null），所以先用 `GET /packagecontrol/package/app` 讀出目前的值，連同新 icon 整份送回去（截圖是 data URL，當文字欄位送回會原樣保存）。Portal 編輯畫面沒有的欄位（price、requirement、highlight 等）跟 Portal 編輯時一樣會被清掉。
+  - app id 和 Portal 一樣取 app 名稱裡的英文字母和數字（`Notepad++` → `Notepad`）。`typeValid` **只檢查是否被其他帳號用掉**（`findPackageBelongToOtherOwnerCount`），自己帳號的 app 已存在時它仍回 true，所以另外用 `package/latest/storageinfo` 確認這個 app 還沒有套件；已存在就拒絕，並提示改用 `request_publish_version`。
+- **icon**（目標是程式本身的圖示，不是安裝程式的）：winget manifest 的 Icons（驗 `IconSha256`）→ **Chocolatey 套件的 `IconUrl`**（社群整理的 app 圖示；只用標題跟 winget `PackageName` 相同、而且兩邊都有網址時 `ProjectUrl` 跟 `PackageUrl`／`PublisherUrl` 同網域的套件，避免把 Notepad2 當成 Notepad++）→ **官網**的大圖示（128 px 以上：`<link rel="apple-touch-icon"/"icon">`、`/favicon.ico`）→ **安裝檔裡的圖示**（MSI 的 `Icon` 表、exe 的 `RT_GROUP_ICON`）→ 以上都太小時取最大的 → 字母佔位圖。安裝檔排在後面，因為 exe 安裝檔帶的通常是安裝工具的圖示（Inno Setup 的箭頭加托盤、NSIS 的箱子），有些 MSI 存的也是安裝程式圖示（PuTTY）。不支援 SVG。一律轉成 PNG；小於 128 px 的用最近鄰整數倍放大。摘要會寫出來源和尺寸，以及本機的 `icon_path` 方便先看。
+  - 實例：Sublime Text 4（Inno Setup exe）原本取到安裝程式的「向下箭頭」圖示、PuTTY 取到安裝程式的箱子圖示；現在 Sublime Text、PuTTY、WinRAR、Everything 都取自 Chocolatey（128–256 px 的程式圖示），Notepad++ 取自 winget manifest。
+  - **已上架 app 換 icon**：`request_update_app_icon(app, winget_id | image_url)` → 確認 → `confirm_action`，送 `PATCH /packagecontrol/package/detail` 且表單**只有 icon**。這支 PATCH 是部分更新：`setPackageDetailByForm` 會把沒帶的欄位設成 null，但最後的 `PackageDetailBean.updatePackageDetail(…, skipNull=true)` 不寫入 null 欄位，所以標題、描述、截圖等都不會變（Portal 的「新增版本」也只送 `version` 和 `lastupdate`）。
 - **預設值**：儲存庫取第一個非 master 的（master 會被伺服器拒絕）；作業系統取符合「Windows + 架構」的那一個（有多個就要指定 `os_tag`）；提供者用名稱比對 winget 的 Publisher，沒有就在送出應用程式資訊時一併建立（`comName`）；技術支援取第一筆；**`share` 預設 false（不公開）**。
 - **上傳是非同步的**：`POST /packagecontrol/package` 只代表伺服器收下了，接著解析 zip、上傳到儲存庫、寫 DB。工具會輪詢 `byname/package/uploadstatus`，看到 `UPLOAD_END` 且 `SUCCESS` 才送 `POST /packagecontrol/package/detail`（標題、描述、分類、關鍵字、提供者、技術支援、icon）。解析失敗（例如 `PACKAGE_INVALID`）就停下，不建立應用程式資訊。
 - **一律人工確認**：`DEVICEON_AUTO_CONFIRM=all` 也不會自動上架。按下確認時會再檢查 zip 的 md5 有沒有變，以及 app id 是不是剛好被別人用掉。
 - 上架後可以接著 `list_installable_apps(did)` → `request_app_install(did, app=<app id>)` 找一台測試機試裝。
-- **第一期限制**：只支援 Windows、一個 app 一個作業系統、只能新增 app（已存在的 app 要新增版本請用 Portal 的「新增版本」）。
+- **限制**：只支援 Windows、一個套件一個作業系統。
 - **需要外網**：MCP server 那台主機要能連 `cdn.winget.microsoft.com` 和廠商的下載網址；安裝檔快取在 `DEVICEON_PUBLISH_CACHE_DIR`（預設 `%LOCALAPPDATA%\deviceon-mcp`），同一個 SHA-256 不會重複下載。
 - **授權**：摘要會列出 manifest 的 License；看起來是專有／免費軟體／試用版等不一定能再散佈的授權時，會加上警告。
+
+#### 新增版本與刪除（第二期）
+
+- **新增版本**：`request_publish_version(app, winget_id[, version])` → 確認 → `confirm_action`。做法照 Portal「新增版本」（`AddNewVersion.vue`）：
+  - 用同一個 app id 組新版本的套件（安裝檔下載、雜湊、簽章、腳本都跟新增 app 相同），上傳完成後送 `PATCH /packagecontrol/package/detail`，表單只有 `version` 和 `lastupdate`，標題、描述、icon 等不變。
+  - 作業系統預設沿用 app 目前的平台（依名稱比對，跟 Portal 的預選相同），有多個時要指定 `os_tag`。
+  - **版本已存在、或不比目前最新版新就拒絕**：裝置只會把更高的版本當成更新。要重做同一個版本，先刪掉那個版本。
+  - 上架後，已安裝這個 app 的裝置就會看到更新（`list_ota_candidates`／`check_ota_readiness` → `request_ota_install`）。
+- **版本清單**：`list_app_versions(app)`，讀 `GET /packagecontrol/bytype/package?type=`（Portal 的「版本歷史」），列出版本、平台和套件檔名。
+- **刪除**：`request_delete_app(app[, version])` → 確認 → `confirm_action`。
+  - 不給版本：`DELETE /packagecontrol/bytype/package?groupType=`（Portal 刪除 app），刪掉這個帳號在該儲存庫的所有版本。給版本：`DELETE /packagecontrol/cluster/package?names=`（Portal 刪除版本歷史）。
+  - 刪除由 Worker 非同步處理，工具輪詢 `bytype/package/deletestatus` 或 `cluster/package/deletestatus` 直到 `DELETE_END`。
+  - **刪完再查一次版本清單**：by-type 的刪除狀態在「這個帳號沒有任何套件」時也會回 `DELETE_END` + `SUCCESS`（例如 app 屬於別的帳號、根本沒刪到），所以只看狀態會誤判成功。
+  - 警告會列出用到這個 app 的 OTA 排程數（`/schedulecontrol/schedule/cnt`，跟 Portal 一樣）、刪的是不是最新版或唯一的版本。已經裝在裝置上的不受影響，要移除請用 `request_app_uninstall`。
+  - 應用程式資訊（package_detail）不會跟著刪除，之後用同一個 app id 重新上架時會沿用並更新。
+  - 一律人工確認。
+
+#### 上架後自動試裝（第二期）
+
+上架或上架新版本之後，先在一台測試機上試裝，確認安裝和解除安裝都正常，**而且測試機會回到試裝前的狀態**，再推給其他裝置。要同時開 `ota_publish` 和 `ota_control` 才有這兩個工具（試裝會在裝置上安裝軟體）。
+
+流程：`list_trial_devices(app)` → Agent 列出可用的裝置，**請使用者選一台當測試機，並告知試裝完會乾淨地解除安裝** → `request_trial_install(app, did)` → 使用者同意 → `confirm_action`。
+
+- **可當測試機的裝置**：伺服器會提供這個版本的在線裝置（`caninstall`：作業系統／agent tag 相符、還沒裝這個版本），**再排除已經裝了這個 app 任何版本的裝置**，因為試裝最後會解除安裝，會把它原本的那份也移除。被排除的會列在 `not_suitable` 並說明原因。
+- **送出前的檢查**：裝置在線、沒有這個 app、伺服器確實會提供給它、這個版本有解除安裝步驟（`FeatureTags` 有 removeFile／removeScript，否則無法清理）、`check_ota_readiness` 不是 `blocked`（`warn` 會列在警告）。
+- **`confirm_action` 依序執行**（全部在 `DEVICEON_TRIAL_TIMEOUT_SEC`，預設 600 秒內完成，配合 11 分鐘的 MCP 工具 timeout）：
+  1. 安裝（跟 `request_app_install` 相同的請求）並等結果。套件的 `install.bat` 裝完會確認「程式和功能」裡真的有，沒有就讓安裝失敗。
+  2. 確認 DeviceOn 的已安裝清單有這個版本。
+  3. 解除安裝（跟 `request_app_uninstall` 相同的請求）並等結果。`uninstall.bat` 會等到「程式和功能」裡的項目消失，否則失敗。
+  4. 確認 DeviceOn 的已安裝清單沒有它了。
+- **等待解除安裝結果時只看解除安裝開始之後的工作**（`wait_for_ota_completion` 新增 `since_ms`）；否則同一個套件名稱的安裝成功紀錄會被誤當成解除安裝的結果。
+- **結果**：`passed`、`install_failed`、`uninstall_failed`、`install_not_started`、`install_timeout`、`uninstall_timeout`……，以及 `device_clean`（true／false／null = 不確定），和下一步怎麼做。
+  - 安裝失敗但 DeviceOn 仍列出這個 app（裝了一半）時，**也會解除安裝**，盡量讓測試機回到原狀。
+  - 解除安裝失敗時，會提醒到裝置上確認：DeviceOn 曾在解除安裝失敗時照樣把 app 從已安裝清單移除。
+  - 逾時會說明哪個步驟還在跑，以及怎麼接著等、怎麼手動清理。
+- 一律人工確認，`DEVICEON_AUTO_CONFIRM=all` 也一樣。
 
 ### 告警規則（Rule Engine）是怎麼運作的
 
@@ -279,7 +326,7 @@ src/deviceon_mcp/
     ├── logs/           # eventlog.py（Windows 事件記錄）、events.py（DeviceOn 事件）、shutdown.py（關機原因分析）
     ├── rules/          # engine.py（門檻告警規則：列出、設定、刪除）
     ├── ota/            # status.py（候選裝置、狀態、歷史）、checks.py（環境檢測、失敗診斷）、install.py（ota_control：單台更新）、apps.py（已安裝／可安裝 app、新 app 安裝、解除安裝）、codes.py（錯誤碼分類、事件解析）、codes_data.py（產生的錯誤碼表）
-    ├── publish/        # ota_publish：winget.py（索引、MSZIP、雜湊鏈）、scripts.py（單檔、自帶 PowerShell 的安裝／解除安裝腳本）、package.py（套件 zip 格式）、icon.py（winget／MSI／exe／官網圖示）、publish.py（流程、上傳、換 icon）
+    ├── publish/        # ota_publish：winget.py（索引、MSZIP、雜湊鏈）、scripts.py（單檔、自帶 PowerShell 的安裝／解除安裝腳本）、package.py（套件 zip 格式）、icon.py（winget／MSI／exe／官網圖示）、publish.py（上架、新版本、刪除、換 icon）、trial.py（測試機試裝與清理）
     └── remote/         # command.py
 simulator/
 ├── windows/            # cpu_hog.exe（C#，build.bat 以內建 .NET Framework 4 編譯）
@@ -423,7 +470,12 @@ echo $env:DEVICEON_BASE_URL     # 應顯示剛才設定的網址
       "mcp__deviceon__get_app_source",
       "mcp__deviceon__list_publish_options",
       "mcp__deviceon__request_publish_app",
-      "mcp__deviceon__request_update_app_icon"
+      "mcp__deviceon__request_update_app_icon",
+      "mcp__deviceon__request_publish_version",
+      "mcp__deviceon__list_app_versions",
+      "mcp__deviceon__request_delete_app",
+      "mcp__deviceon__list_trial_devices",
+      "mcp__deviceon__request_trial_install"
     ],
     "ask": [
       "mcp__deviceon__confirm_action"
@@ -439,7 +491,7 @@ echo $env:DEVICEON_BASE_URL     # 應顯示剛才設定的網址
 - `confirm_action` 一律詢問：就算 Agent 誤以為使用者已經同意，Claude Code 也會再跳出確認視窗。加上 server 端的 token 機制，總共有兩道關卡。
 - `request_*` 可以放行，因為它們只回傳摘要和 token，不會改變裝置。
 - 要開啟 control／logs／rules／ota／ota_control／remote，在 `.mcp.json` 的 env 設 `"DEVICEON_TOOLSETS": "common,diagnose,control,logs,rules,ota"`（要從 MCP 安裝 OTA 再加上 `ota_control`）；`remote` 另外要加 `"DEVICEON_ALLOW_REMOTE_COMMAND": "true"`。
-- 要讓 AI 上架 app 到應用商店，再加上 `ota_publish`（需要外網，見 [App 上架](#app-上架ota_publish是怎麼運作的)）。可選的 env：`DEVICEON_PUBLISH_LANGUAGE`（描述與更新日誌的語言，預設 `zh-TW`）、`DEVICEON_PUBLISH_CACHE_DIR`、`DEVICEON_UPLOAD_TIMEOUT_SEC`（預設 600）、`DEVICEON_PUBLISH_MAX_DOWNLOAD_MB`（預設 2048）。
+- 要讓 AI 上架 app 到應用商店，再加上 `ota_publish`（需要外網，見 [App 上架](#app-上架ota_publish是怎麼運作的)）。可選的 env：`DEVICEON_PUBLISH_LANGUAGE`（描述與更新日誌的語言，預設 `zh-TW`）、`DEVICEON_PUBLISH_CACHE_DIR`、`DEVICEON_UPLOAD_TIMEOUT_SEC`（預設 600）、`DEVICEON_PUBLISH_MAX_DOWNLOAD_MB`（預設 2048）、`DEVICEON_TRIAL_TIMEOUT_SEC`（試裝的總時間上限，預設 600）。試裝的兩個工具要再加上 `ota_control` 才會出現。
 - `MCP_TOOL_TIMEOUT`（毫秒）：`capture_top_processes` 最長會執行 600 秒，設為 11 分鐘可以避免工具執行到一半被中斷。 `request_publish_app`（下載安裝檔）和上架的 `confirm_action`（上傳加上伺服器處理）也受 `DEVICEON_UPLOAD_TIMEOUT_SEC` 限制；上架很大的 app 時，兩個值要一起調高。
 
 ### （選用）YOLO 模式：跳過確認

@@ -51,6 +51,8 @@ class Settings:
     publish_max_download_mb: int = 2048
     # Language the AI writes App Store texts in (description, changelog), e.g. zh-TW, en-US
     publish_language: str = "zh-TW"
+    # Max time of a trial install (install + uninstall on one test device); keep it under the MCP tool timeout
+    trial_timeout_sec: int = 600
 
     @staticmethod
     def from_env() -> "Settings":
@@ -89,6 +91,7 @@ class Settings:
             upload_timeout_sec=_int("DEVICEON_UPLOAD_TIMEOUT_SEC", 600),
             publish_max_download_mb=_int("DEVICEON_PUBLISH_MAX_DOWNLOAD_MB", 2048),
             publish_language=os.environ.get("DEVICEON_PUBLISH_LANGUAGE") or "zh-TW",
+            trial_timeout_sec=_int("DEVICEON_TRIAL_TIMEOUT_SEC", 600),
         )
 
 

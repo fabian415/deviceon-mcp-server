@@ -791,3 +791,34 @@ async def test_os_image_missing_file_and_windows(deps, fake):
     fake.ostype = "Windows 10 Enterprise"
     r = await status.get_ota_status(deps, DID)
     assert "os_image" not in r["device"]
+
+
+def test_waiting_job_is_explained():
+    # The REST filter translates '#TK#DEPLOYING#TK#' ('Deploying', or another language): judged by the job's age.
+    now = 1_800_000_000_000
+    for msg in ("Deploying", "部署中", "#TK#DEPLOYING#TK#"):
+        item = status.history_item({"sessionId": 1950, "otaTs": now - 5_000, "otaAct": "Uninstall",
+                                    "pkgName": "p.zip", "errorCode": "WAIT_RESULT", "errorMsg": msg}, now)
+        assert item["result"] == "no_result_yet" and "asynchronously" in item["note"]
+    old = status.history_item({"sessionId": 1, "otaTs": now - 25 * 3600_000, "errorCode": "WAIT_RESULT",
+                               "errorMsg": "Record is not exist"}, now)
+    assert old["result"] == "no_result_recorded" and "lost" in old["note"]
+
+
+async def test_wait_does_not_stop_on_a_fresh_job_without_result(deps, fake):
+    # Right after the request: the job is in the summary as WAIT_RESULT 'Deploying' and the status table is
+    # still empty. That is not a result; keep following the job (a trial once ended here after 1 s).
+    _job(fake, fake.now, "WAIT_RESULT", "Deploying")
+
+    def downloading(f):
+        f.ota_install_status = [_run("DOWNLOADING", 55)]
+
+    def finish(f):
+        f.ota_install_status = []
+        f.ota_jobs = []
+        _job(f, f.now, "SUCCESS", duration=17_000)
+
+    _scripted(deps, fake, [downloading, finish])
+    r = await status.wait_for_ota_completion(deps, DID, PKG, poll_sec=10)
+    assert r["result"] == "success" and r["waited_sec"] == 20
+    assert [s["status"] for s in r["steps"]] == ["DOWNLOADING"]

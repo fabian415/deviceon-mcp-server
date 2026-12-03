@@ -2,6 +2,9 @@
 
 search_app_source -> get_app_source -> list_publish_options -> request_publish_app (downloads, checks, builds the
 package, shows the scripts; nothing reaches DeviceOn) -> confirm_action (upload + App Store entry).
+Existing apps: request_publish_version (new version), list_app_versions + request_delete_app (a version or the
+whole app), request_update_app_icon. With 'ota_control' also on: list_trial_devices + request_trial_install
+(install on one test device, check, uninstall cleanly).
 Off by default; needs internet access from the MCP server host (cdn.winget.microsoft.com and the vendor's
 download site). Never auto-confirmed.
 """
@@ -16,7 +19,7 @@ from pydantic import Field
 
 from ...actions import register_action, request_annotations
 from ...deps import Deps
-from . import publish
+from . import publish, trial
 
 WingetId = Annotated[str, Field(description="winget package id from search_app_source, e.g. 'Notepad++.Notepad++'")]
 
@@ -28,6 +31,8 @@ def _ro(title: str) -> ToolAnnotations:
 def register(mcp: FastMCP, deps: Deps) -> None:
     register_action(deps, publish.ACTION, "Publish app to App Store", publish.execute)
     register_action(deps, publish.ICON_ACTION, "Update App Store icon", publish.execute_update_icon)
+    register_action(deps, publish.VERSION_ACTION, "Publish new app version", publish.execute_version)
+    register_action(deps, publish.DELETE_ACTION, "Delete app from App Store", publish.execute_delete)
 
     @mcp.tool(annotations=_ro("Search app source"))
     async def search_app_source(
@@ -114,4 +119,89 @@ def register(mcp: FastMCP, deps: Deps) -> None:
         entry's current title, description, categories, keywords, company, contact and screenshots.
         """
         return await publish.request_update_app_icon(deps, app, winget_id, image_url)
+
+    @mcp.tool(annotations=request_annotations(deps, publish.VERSION_ACTION, "Request new app version"))
+    async def request_publish_version(
+        app: Annotated[str, Field(description="App id of an app already in the App Store, e.g. 'PuTTY'")],
+        winget_id: WingetId,
+        version: Annotated[str | None, Field(description="winget version; default: the newest")] = None,
+        changelog: Annotated[str | None, Field(description="Changelog of this version in the configured language; "
+                                                           "default: winget release notes")] = None,
+        architecture: Annotated[Literal["x64", "x86", "arm64"], Field(description="Installer architecture")] = "x64",
+        installer_type: Annotated[str | None, Field(description="Force an installer type (wix, msi, nullsoft, inno, "
+                                                                "burn, exe); default: MSI first")] = None,
+        os_tag: Annotated[str | None, Field(description="DeviceOn operating system tag or title; default: the app's "
+                                                        "current one")] = None,
+        deviceon_version: Annotated[str | None, Field(description="Override the DeviceOn version (3-4 numeric "
+                                                                  "parts)")] = None,
+        reboot: Annotated[bool, Field(description="Restart devices after the install")] = False,
+    ) -> dict:
+        """Prepare publishing a NEW VERSION of an app already in the DeviceOn App Store (the Portal's 'Add New
+        Version'). Does NOT upload anything.
+
+        Refuses a version that is already published or not newer than the newest one. Downloads and checks the
+        installer like request_publish_app, builds the package under the same app id and operating system, and
+        returns a confirm_token, a summary with the scripts, and warnings. confirm_action uploads it and sets the
+        App Store version; title, description, icon etc. stay. Devices with the app then see it as an update.
+        """
+        return await publish.request_publish_version(deps, app, winget_id, version, changelog, architecture,
+                                                     installer_type, os_tag, deviceon_version, reboot)
+
+    @mcp.tool(annotations=ToolAnnotations(title="List app versions", readOnlyHint=True, openWorldHint=False))
+    async def list_app_versions(
+        app: Annotated[str, Field(description="App id of an app in the App Store, e.g. 'PuTTY'")],
+    ) -> dict:
+        """Versions of an App Store app in its repository (the Portal's Version History): version, platforms and
+        package file names. Read-only.
+        """
+        return await publish.list_app_versions(deps, app)
+
+    @mcp.tool(annotations=request_annotations(deps, publish.DELETE_ACTION, "Request app delete"))
+    async def request_delete_app(
+        app: Annotated[str, Field(description="App id of an app in the App Store, e.g. 'PuTTY'")],
+        version: Annotated[str | None, Field(description="Delete only this version; omit to delete the whole app "
+                                                         "(all versions)")] = None,
+    ) -> dict:
+        """Prepare deleting an app (all versions) or one version from the DeviceOn App Store repository, like the
+        Portal's delete buttons. Does NOT delete anything.
+
+        Returns a confirm_token, what will be deleted, and warnings (OTA schedules that use the app, last version).
+        Devices that installed the app keep it. Always needs the user's explicit yes before confirm_action, which
+        deletes, waits until the server is done and checks nothing is left.
+        """
+        return await publish.request_delete_app(deps, app, version)
+
+    if "ota_control" not in deps.settings.toolsets:
+        return   # the trial installs software on a device: only where installing from MCP is allowed
+
+    register_action(deps, trial.ACTION, "Trial install on a test device", trial.execute)
+
+    @mcp.tool(annotations=ToolAnnotations(title="List trial devices", readOnlyHint=True, openWorldHint=False))
+    async def list_trial_devices(
+        app: Annotated[str, Field(description="App id of an app in the App Store, e.g. 'PuTTY'")],
+        version: Annotated[str | None, Field(description="Version to try; default: the newest")] = None,
+        group: Annotated[str | None, Field(description="Device group name or gid; default: all your groups")] = None,
+    ) -> dict:
+        """Devices that can be the test machine for a trial install of an App Store app: online, the operating
+        system matches, and the app is not installed yet (the trial ends with an uninstall). Read-only. Show the
+        list and ask the user which device to use, telling them the trial installs, checks and then cleanly
+        uninstalls the app.
+        """
+        return await trial.list_trial_devices(deps, app, version, group)
+
+    @mcp.tool(annotations=request_annotations(deps, trial.ACTION, "Request trial install"))
+    async def request_trial_install(
+        app: Annotated[str, Field(description="App id of an app in the App Store, e.g. 'PuTTY'")],
+        did: Annotated[int, Field(description="Test device id the user chose from list_trial_devices")],
+        version: Annotated[str | None, Field(description="Version to try; default: the newest")] = None,
+    ) -> dict:
+        """Prepare a trial install of an App Store app on ONE test device: install, check it is installed,
+        uninstall, check it is gone, so the device ends as it was. Does NOT install anything.
+
+        Refuses a device that already has the app, a version without an uninstall step, and a device whose OTA
+        readiness is blocked. Returns a confirm_token, the plan and warnings; call confirm_action only after the
+        user's explicit yes (never auto-confirmed). confirm_action runs all steps (up to DEVICEON_TRIAL_TIMEOUT_SEC)
+        and reports result passed / install_failed / uninstall_failed / ..., device_clean and what to do next.
+        """
+        return await trial.request_trial_install(deps, app, did, version)
 
