@@ -35,6 +35,8 @@ class Deps:
     # httpx.AsyncClient for the public internet (toolset 'ota_publish': winget index, installers, icons).
     # Created on first use; tests inject one with a mock transport.
     web: Any = None
+    # Toolset 'security': NVD rate limiter and in-memory caches (tools/security/nvd.py SecurityState).
+    security: Any = None
 
 
 def _login_store():

@@ -447,6 +447,16 @@ class DeviceOnClient:
         data = await self._request("GET", "/packagecontrol/package/installable/brick", params={"agentId": agent_id})
         return self._coat(data)
 
+    async def appstore_apps(self, kind: str = "APP", page_size: int = 100, page_no: int = 1) -> dict:
+        """GET /packagecontrol/package/app/brick: the App Store's apps the caller can see (the Portal's App Store
+        page), one per groupType, newest first. kind: APP / SOLUTION / IMAGE / LAYOUT / ALL.
+
+        -> {"total": n, "e": [PackageAppBrickInfo: groupType, type, ownerId, kind, title, tag, descriptionShort,
+        icon (base64; dropped by callers), comId, comName]}.
+        """
+        params = {"kind": kind, "pageSize": page_size, "no": page_no, "orderBy": "TS", "orderType": "DESC"}
+        return await self._request("GET", "/packagecontrol/package/app/brick", params=params) or {}
+
     async def ota_app_latest_storages(self, group_type: str) -> list[dict]:
         """GET /packagecontrol/package/latest/storageinfo?groupType=: storages holding the app's newest
         version -> [{"stgId", "stgName"}] (the Portal preselects the first)."""

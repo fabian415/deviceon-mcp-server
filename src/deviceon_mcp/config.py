@@ -53,6 +53,10 @@ class Settings:
     publish_language: str = "zh-TW"
     # Max time of a trial install (install + uninstall on one test device); keep it under the MCP tool timeout
     trial_timeout_sec: int = 600
+    # Toolset 'security': NVD API key (optional; without it NVD allows 5 requests per 30 s, with it 50)
+    nvd_api_key: str | None = None
+    # Toolset 'security': optional JSON file with extra winget id -> CPE mappings (see tools/security/cpe_map.py)
+    cpe_map_file: str | None = None
 
     @staticmethod
     def from_env() -> "Settings":
@@ -92,6 +96,8 @@ class Settings:
             publish_max_download_mb=_int("DEVICEON_PUBLISH_MAX_DOWNLOAD_MB", 2048),
             publish_language=os.environ.get("DEVICEON_PUBLISH_LANGUAGE") or "zh-TW",
             trial_timeout_sec=_int("DEVICEON_TRIAL_TIMEOUT_SEC", 600),
+            nvd_api_key=os.environ.get("NVD_API_KEY") or None,
+            cpe_map_file=os.environ.get("DEVICEON_CPE_MAP") or None,
         )
 
 

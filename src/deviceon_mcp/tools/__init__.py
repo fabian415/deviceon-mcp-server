@@ -13,7 +13,7 @@ from mcp.server.fastmcp import FastMCP
 
 from ..actions import check_auto_confirm
 from ..deps import Deps
-from . import common, control, diagnose, logs, ota, publish, remote, rules
+from . import common, control, diagnose, logs, ota, publish, remote, rules, security
 
 TOOLSETS: dict[str, Callable[[FastMCP, Deps], None]] = {
     "common": common.register,
@@ -25,6 +25,7 @@ TOOLSETS: dict[str, Callable[[FastMCP, Deps], None]] = {
     "ota_control": ota.register_control,  # request_ota_install (one device; agent/app/image); implies 'ota'
     "ota_publish": publish.register,  # package a winget app and publish it to the App Store (needs internet)
     "remote": remote.register,  # also needs DEVICEON_ALLOW_REMOTE_COMMAND=true
+    "security": security.register,  # read-only: CVEs of App Store apps / installed versions (NVD + KEV; internet)
 }
 # Toolsets that are useless without another one: enabling the first enables the second.
 IMPLIES: dict[str, str] = {"ota_control": "ota"}

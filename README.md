@@ -61,6 +61,7 @@ AI Agent (OpenClaw)  ──MCP──▶  DeviceOn MCP Server  ──REST /rmm/v1
 | ota_publish | `request_delete_app`（刪除整個 app 或某個版本；一律人工確認） | 讀（只發 token） | 確認後 `DELETE /packagecontrol/bytype/package` 或 `/cluster/package` → 輪詢 deletestatus → 再查版本確認 |
 | ota_publish（＋ota_control） | `list_trial_devices`（可當測試機的裝置：在線、作業系統相符、還沒裝這個 app） | 讀 | `otadevicemanager/group/{gid}/devices/caninstall`（`groupType` + `version`）+ 各裝置的 `packagecontrol/device/packages/install` |
 | ota_publish（＋ota_control） | `request_trial_install`（在一台測試機上安裝 → 檢查 → 解除安裝 → 檢查；一律人工確認） | 讀（只發 token） | 先跑 `check_ota_readiness` → 確認後 `POST /upgradecontrol/devgroup/upgrader` → 等結果 → `DELETE /upgradecontrol/upgrader` → 等結果 |
+| security | `scan_app_vulnerabilities`（App Store 的 app 與版本、各裝置裝了哪些 app 與版本 → 對照表 winget id → CPE → NVD CVE 與 CISA KEV；回傳 app、目前版本、CVE、CVSS、是否在 KEV、修補版本、受影響的裝置） | 讀（外網） | `GET /packagecontrol/package/app/brick?kind=APP`、`package/latest/storageinfo` + `stg/{stgId}/version`、`GET /v1/devicegroups/devices` + 各裝置的 `packagecontrol/device/packages/install`；外網：`services.nvd.nist.gov/rest/json/cves/2.0`、CISA KEV JSON（都快取 24 小時） |
 | （自動） | `confirm_action` | **寫（破壞性）** | 執行任何 `request_*` 準備好的動作（包括 kill） |
 
 - `diagnose` 是**純唯讀**；所有會改變裝置的動作（包括 kill）都在 `control`／`remote`，一律經過 `confirm_action`。只開 `common,diagnose` 的部署不能 kill。
@@ -281,6 +282,30 @@ AI Agent (OpenClaw)  ──MCP──▶  DeviceOn MCP Server  ──REST /rmm/v1
   - 逾時會說明哪個步驟還在跑，以及怎麼接著等、怎麼手動清理。
 - 一律人工確認，`DEVICEON_AUTO_CONFIRM=all` 也一樣。
 
+### 弱點掃描（`security`）是怎麼運作的
+
+唯讀 toolset，只有一個工具 `scan_app_vulnerabilities`。**CVE 比對由工具做，結果是確定的**；模型只負責解讀結果、排優先順序、規劃修補流程（例如 `request_publish_version` 上架修補版 → `request_ota_install` 更新裝置），不負責判斷某個版本有沒有漏洞。
+
+1. **App Store 的 app 與版本**：`GET /packagecontrol/package/app/brick?kind=APP`（Portal 應用商店頁，分頁），每個 app 再用 `package/latest/storageinfo` + `stg/{stgId}/version` 取版本。
+2. **裝置上的版本**：逐頁 `GET /v1/devicegroups/devices`，每台（同時最多 8 台）讀 `packagecontrol/device/packages/install`；`pkgType` 是 `<groupType>(<tag>)`，`pkgVersion` 是已安裝版本。DeviceOn agent 不列入。預設最多 500 台（`max_devices`），可用 `device_filter` 只看部分裝置。
+3. **app → CPE**：App Store 沒有記錄 app 是從哪個 winget 套件上架的，所以用 app 的標題（其次 app id）比對對照表裡的名稱，對到 winget id，再對到 NVD 的 CPE `vendor:product`（[`tools/security/cpe_map.py`](src/deviceon_mcp/tools/security/cpe_map.py)，內建 36 個常見 app，2026-12 逐一用 NVD 驗證過都查得到 CVE）。比對是確定的：名稱正規化（小寫、`+` 變 `plus`、只留英數）後完全相同才算，所以 Windows「Notepad」不會被當成 Notepad++。**對不到的 app 列在 `unmapped_apps`，不檢查、也不猜。** 擴充方式：
+   - 工具參數 `app_map`：`{"ContosoEditor": "cpe:2.3:a:contoso:editor"}` 或 `{"My7z": "7zip.7zip"}`（winget id 要在對照表裡）。
+   - 環境變數 `DEVICEON_CPE_MAP` 指向 JSON 檔：`[{"winget_id": "Contoso.Editor", "cpe": "contoso:editor", "names": ["Contoso Editor"]}]`，或簡寫 `{"Contoso.Editor": "contoso:editor"}`（簡寫沒有 names，只能給 `app_map` 用）。檔案裡的項目優先於內建的。
+4. **NVD CVE API 2.0**：每個產品查一次 `?virtualMatchString=cpe:2.3:a:<vendor>:<product>`（每頁 2000 筆，自動翻頁），拿到該產品所有 CVE，再**在本地**依 `cpeMatch` 的 `versionStartIncluding`／`versionStartExcluding`／`versionEndIncluding`／`versionEndExcluding` 或確切版本比對每個版本。同一份清單可以比對所有版本，所以快取很有效。版本比較只看數字、缺的部分補 0（`24.08` = `24.8.0`，DeviceOn 會把版本補成 3 段）。已撤銷（Rejected）的 CVE 排除。
+   - **修補版本 `fixed_in`** = 命中的範圍的 `versionEndExcluding`；NVD 沒給（只有 `versionEndIncluding`、只列確切版本、沒有上限）就是 `null`。每個版本另外給 `upgrade_to_at_least`（修掉列出的所有 CVE 的最低版本）、`fix_known_for_all`、`latest_store_version_fixes_all`（App Store 最新版是否已經修好）。
+   - **CVSS**：優先用 v3.1，其次 v4.0、v3.0、v2；同一版優先用 NVD 自己（`Primary`）的分數。
+   - **嚴重度 `severity`**：NVD 的 `baseSeverity`（CRITICAL／HIGH／MEDIUM／LOW）；NVD 沒給時依分數換算（≥9 CRITICAL、≥7 HIGH、≥4 MEDIUM、>0 LOW）。每個版本與 app 另有 `max_severity`、`severity_counts`，summary 有 `cves_by_severity`（不重複的 CVE 數）。
+5. **CISA KEV**：下載 `known_exploited_vulnerabilities.json`，每個 CVE 標 `in_kev`，在 KEV 的附 `date_added`、`due_date`、是否用於勒索軟體。KEV 下載失敗時 `in_kev` 是 `null`，掃描照樣完成。
+6. **排序與輸出**：有漏洞的 app 在前，KEV 數多、CVSS 高的優先；每個版本的 CVE 也是 KEV 優先、再依 CVSS。`max_cves`（預設 20）只限制列出的筆數，`cve_count` 等計數永遠是完整的；`min_cvss` 可以隱藏低分 CVE（KEV 的一律顯示）。
+
+**快取與速率限制**：NVD 與 KEV 的結果都以 JSON 存在 `<DEVICEON_PUBLISH_CACHE_DIR>/security/`，24 小時內直接用（`refresh=true` 強制重抓）。NVD 沒有 API key 時每 30 秒只能 5 次、有 key 時 50 次，server 內建滑動視窗限制，碰到 403／429／5xx 會等 6、12、18 秒重試 3 次，再失敗就把該 app 標成 `status: error`，其他 app 照常。第一次掃很多 app 又沒有 key 會比較慢（例如 20 個產品約 2 分鐘；Chrome 這種 CVE 很多的產品要翻 4 頁）。申請 key：<https://nvd.nist.gov/developers/request-an-api-key>，設成環境變數 `NVD_API_KEY`。
+
+**已知限制**：
+- 比對忽略 CPE 設定裡的「running on」平台條件（例如「7-Zip 在 Windows 上」），只看該產品的版本範圍，所以可能稍微偏多、不會漏。
+- 結果只會和 NVD 的資料一樣準：有些 CVE 在 NVD 只列確切版本（例如 CVE-2025-11001 只列 7-Zip 24.09），沒列到的版本就不會命中；NVD 尚未分析（`Awaiting Analysis`）的新 CVE 通常還沒有 CPE 設定，也不會出現。
+- 版本字串裡的字母會被忽略（`1.2.3b` 當成 `1.2.3`）；沒有數字的版本無法比對，會附 `note`。
+- 只看得到 DeviceOn 安裝或追蹤的軟體（Portal「已安裝」），不是 Windows 裡的所有程式。
+
 ### 告警規則（Rule Engine）是怎麼運作的
 
 已讀過後端原始碼（`RuleEngineMgmt`、`RuleEngineBean`）與 Portal 規則編輯頁的前端，並在測試伺服器上讀過現有規則（2026-11-25）。
@@ -324,7 +349,8 @@ AI Agent (OpenClaw)  ──MCP──▶  DeviceOn MCP Server  ──REST /rmm/v1
 
 已在實機（nvthorair075a1，Ubuntu 24.04，2026-12）驗證。Linux agent 的終端機在 PTY 上跑的是 `/bin/login`，開 session 就是 `<host> login:`，跟 Windows 直接給 SYSTEM 的 `cmd.exe` 不同。之前把指令放在第一個請求裡送出，在 Linux 上會被當成帳號，所以 `request_run_command`（`shell=sh`）和讀 `/etc/OEMInfo.ini` 在實機上從來沒有成功過。
 
-- **協定**（照 Portal 的 `WebShell.js`／ShellInABox）：先送 `{"reqId":1,"cmdstr":""}` 開 session，之後每次輸入都送 hex 編碼的 UTF-8（`ls` → `6C730D`），每則最多 2000 bytes。登入後等到 shell 提示字元（`$`／`#`），再送 `printf <begin>; 指令 ; printf <end>`，輸出取兩個標記之間的內容。標記用 `printf '%s%s
+- **協定**（照 Portal 的 `WebShell.js`／ShellInABox）：先送 `{"reqId":1,"cmdstr":""}` 開 session，之後每次輸入都送 hex 編碼的 UTF-8（`ls
+` → `6C730D`），每則最多 2000 bytes。登入後等到 shell 提示字元（`$`／`#`），再送 `printf <begin>; 指令 ; printf <end>`，輸出取兩個標記之間的內容。標記用 `printf '%s%s
 '` 把兩半接起來，所以回顯的指令行（會依終端機寬度換行）不會被誤判成結束。
 - **帳密從哪裡來**（`os_login.py`），依序：
   1. MCP server 記憶體裡這台裝置 30 分鐘內登入成功過的帳密；
@@ -358,6 +384,7 @@ src/deviceon_mcp/
     ├── logs/           # eventlog.py（Windows 事件記錄）、events.py（DeviceOn 事件）、shutdown.py（關機原因分析）
     ├── rules/          # engine.py（門檻告警規則：列出、設定、刪除）
     ├── ota/            # status.py（候選裝置、狀態、歷史）、checks.py（環境檢測、失敗診斷）、install.py（ota_control：單台更新）、apps.py（已安裝／可安裝 app、新 app 安裝、解除安裝）、codes.py（錯誤碼分類、事件解析）、codes_data.py（產生的錯誤碼表）
+    ├── security/       # 弱點掃描：cpe_map.py（winget id → CPE 對照表與 app 比對）、nvd.py（NVD／KEV 下載、24 小時快取、速率限制、版本比對）、scan.py（scan_app_vulnerabilities）
     ├── publish/        # ota_publish：winget.py（索引、MSZIP、雜湊鏈）、scripts.py（單檔、自帶 PowerShell 的安裝／解除安裝腳本）、package.py（套件 zip 格式）、icon.py（winget／MSI／exe／官網圖示）、publish.py（上架、新版本、刪除、換 icon）、trial.py（測試機試裝與清理）、targets.py（OS tag 解析）、linux.py（Linux 腳本、.deb 解析）
     └── remote/         # command.py
 simulator/
@@ -507,7 +534,8 @@ echo $env:DEVICEON_BASE_URL     # 應顯示剛才設定的網址
       "mcp__deviceon__list_app_versions",
       "mcp__deviceon__request_delete_app",
       "mcp__deviceon__list_trial_devices",
-      "mcp__deviceon__request_trial_install"
+      "mcp__deviceon__request_trial_install",
+      "mcp__deviceon__scan_app_vulnerabilities"
     ],
     "ask": [
       "mcp__deviceon__confirm_action"
@@ -524,6 +552,7 @@ echo $env:DEVICEON_BASE_URL     # 應顯示剛才設定的網址
 - `request_*` 可以放行，因為它們只回傳摘要和 token，不會改變裝置。
 - 要開啟 control／logs／rules／ota／ota_control／remote，在 `.mcp.json` 的 env 設 `"DEVICEON_TOOLSETS": "common,diagnose,control,logs,rules,ota"`（要從 MCP 安裝 OTA 再加上 `ota_control`）；`remote` 另外要加 `"DEVICEON_ALLOW_REMOTE_COMMAND": "true"`。
 - 要讓 AI 上架 app 到應用商店，再加上 `ota_publish`（需要外網，見 [App 上架](#app-上架ota_publish是怎麼運作的)）。可選的 env：`DEVICEON_PUBLISH_LANGUAGE`（描述與更新日誌的語言，預設 `zh-TW`）、`DEVICEON_PUBLISH_CACHE_DIR`、`DEVICEON_UPLOAD_TIMEOUT_SEC`（預設 600）、`DEVICEON_PUBLISH_MAX_DOWNLOAD_MB`（預設 2048）、`DEVICEON_TRIAL_TIMEOUT_SEC`（試裝的總時間上限，預設 600）。試裝的兩個工具要再加上 `ota_control` 才會出現。
+- 要掃 app 的已知漏洞（CVE），加上 `security`（唯讀，需要外網連到 `services.nvd.nist.gov` 與 `www.cisa.gov`，見[弱點掃描](#弱點掃描security是怎麼運作的)）。可選的 env：`NVD_API_KEY`（建議設定，速率從每 30 秒 5 次提高到 50 次）、`DEVICEON_CPE_MAP`（額外的 winget id → CPE 對照表 JSON 檔）。
 - `MCP_TOOL_TIMEOUT`（毫秒）：`capture_top_processes` 最長會執行 600 秒，設為 11 分鐘可以避免工具執行到一半被中斷。 `request_publish_app`（下載安裝檔）和上架的 `confirm_action`（上傳加上伺服器處理）也受 `DEVICEON_UPLOAD_TIMEOUT_SEC` 限制；上架很大的 app 時，兩個值要一起調高。
 
 ### （選用）YOLO 模式：跳過確認

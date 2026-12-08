@@ -153,6 +153,8 @@ class FakeDeviceOn:
         self.ota_apps: dict[str, list[dict]] = {}
         self.ota_app_storages: dict[str, list[dict]] = {}
         self.ota_app_versions: dict[tuple[int, str], list[dict]] = {}
+        # App Store page (packagecontrol/package/app/brick): PackageAppBrickInfo rows, newest first
+        self.store_apps: list[dict] = []
         self.ota_agent_pkg = {"stgId": 1, "pkgVersion": "1.5.3", "pkgName": "WISEAgent-v1.5.3-abc.zip"}
         self.ota_image_pkgs: list[dict] = []       # packagecontrol/image/packages rows (PackageMetadataInfo)
         self.ota_requests: list[tuple[str, dict, str | None]] = []   # (path, query, Timeout header)
@@ -451,6 +453,11 @@ class FakeDeviceOn:
             rows = [p for p in self.ota_image_pkgs if key in p["pkgName"]]
             start, cnt = int(q.get("startIndex", 0)), int(q.get("obtainCnt", 30))
             return httpx.Response(200, json={"e": rows[start:start + cnt], "totalCnt": len(rows), "startIndex": start})
+        if path == "/rmm/packagecontrol/package/app/brick":
+            kind = q.get("kind", "ALL").upper()
+            rows = [r for r in self.store_apps if kind == "ALL" or r.get("kind", "APP") == kind]
+            size, no = int(q.get("pageSize", 5)), int(q.get("no", 1))
+            return httpx.Response(200, json={"total": len(rows), "e": rows[(no - 1) * size:no * size]})
         if path == "/rmm/packagecontrol/package/installable/brick":
             return coat(self.ota_apps.get(q.get("agentId"), []))
         if path == "/rmm/packagecontrol/package/latest/storageinfo":

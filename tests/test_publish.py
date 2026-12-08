@@ -235,6 +235,41 @@ def test_unmszip_multi_block():
         winget.unmszip(b"not mszip")
 
 
+async def test_winget_versions_stay_text(tmp_path):
+    """winget writes versions unquoted: '25.00' must not become 25.0 (7-Zip), '1.10' not 1.1, '010' not 8."""
+    manifest = ("PackageIdentifier: 7zip.7zip\nPackageVersion: 25.00\nInstallers:\n- Architecture: x64\n"
+                "  InstallerType: wix\n  InstallerUrl: https://www.7-zip.org/a/7z2500-x64.msi\n"
+                "  InstallerSha256: AA\nInstallerSuccessCodes: [0, 3010]\n").encode()
+    vd = ("sV: 1.0\nvD:\n"
+          f"- v: 25.00\n  rP: manifests/7/7zip/7zip/25.00/aa\n  s256H: {hashlib.sha256(manifest).hexdigest()}\n"
+          "- v: 19.00\n  rP: manifests/7/7zip/7zip/19.00/bb\n  s256H: '00'\n"
+          "- v: 1.10\n  rP: manifests/7/7zip/7zip/1.10/cc\n  s256H: '00'\n"
+          "- v: 1.9\n  rP: manifests/7/7zip/7zip/1.9/dd\n  s256H: '00'\n"
+          "- v: 010\n  rP: manifests/7/7zip/7zip/010/ee\n  s256H: '00'\n").encode()
+    raw_vd = _mszip(vd)
+    hash_hex = hashlib.sha256(raw_vd).hexdigest()
+
+    def handle(req):
+        if str(req.url) == f"{CDN}/packages/7zip.7zip/{hash_hex[:8]}/versionData.mszyml":
+            return httpx.Response(200, content=raw_vd)
+        if str(req.url) == f"{CDN}/manifests/7/7zip/7zip/25.00/aa":
+            return httpx.Response(200, content=manifest)
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as web:
+        w = winget.Winget(web, str(tmp_path))
+
+        async def row(_wid):
+            return ("7zip.7zip", "7-Zip", "25.00", hash_hex.upper())
+
+        w._package_row = row
+        _pid, items = await w.versions("7zip.7zip")
+        assert [v["v"] for v in items] == ["25.00", "19.00", "010", "1.10", "1.9"]
+        m = await w.manifest("7zip.7zip", "25.00")
+        assert m["PackageVersion"] == "25.00" and m["_versions"][:2] == ["25.00", "19.00"]
+        assert m["Installers"][0]["InstallerSuccessCodes"] == [0, 3010]     # plain ints stay ints
+
+
 def test_version_and_app_id_rules():
     assert package.normalize_version("8.9.9.1") == "8.9.9.1"
     assert package.normalize_version("26.06") == "26.06.0"

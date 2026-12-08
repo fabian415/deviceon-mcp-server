@@ -73,6 +73,32 @@ def unmszip(data: bytes) -> bytes:
     return bytes(out[:total])
 
 
+class _VersionSafeLoader(yaml.SafeLoader):
+    """SafeLoader that never turns a version-looking scalar into a number.
+
+    winget writes versions unquoted, and YAML 1.1 reads `25.00` as the float 25.0, `1.10` as 1.1 and `010` as
+    the octal 8, so version '25.00' (7-Zip) could not be found and versions sorted wrong. Floats keep their
+    source text; ints stay ints only when written as plain decimal (InstallerSuccessCodes etc.).
+    """
+
+
+def _float_as_text(loader: yaml.SafeLoader, node: yaml.ScalarNode) -> str:
+    return loader.construct_scalar(node)
+
+
+def _int_or_text(loader: yaml.SafeLoader, node: yaml.ScalarNode) -> int | str:
+    text = loader.construct_scalar(node)
+    return int(text) if re.fullmatch(r"-?(0|[1-9][0-9]*)", text) else text
+
+
+_VersionSafeLoader.add_constructor("tag:yaml.org,2002:float", _float_as_text)
+_VersionSafeLoader.add_constructor("tag:yaml.org,2002:int", _int_or_text)
+
+
+def load_yaml(text: str | bytes) -> Any:
+    return yaml.load(text, Loader=_VersionSafeLoader)  # noqa: S506 - a SafeLoader subclass
+
+
 def _sha256(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
@@ -164,7 +190,7 @@ class Winget:
         raw = await _get(self.web, url, "winget version list")
         if _sha256(raw) != hash_hex:
             raise ToolError(f"the winget version list of {pid} does not match the index hash; refusing to use it.")
-        data = yaml.safe_load(unmszip(raw)) or {}
+        data = load_yaml(unmszip(raw)) or {}
         items = [v for v in data.get("vD") or [] if isinstance(v, dict) and v.get("v") and v.get("rP")]
         items.sort(key=lambda v: version_key(v["v"]), reverse=True)
         return pid, items
@@ -185,7 +211,7 @@ class Winget:
             raise ToolError(f"the winget manifest of {pid} {entry['v']} does not match its hash; refusing to use it.")
         if raw.startswith(_MSZIP_MAGIC):
             raw = unmszip(raw)
-        doc = yaml.safe_load(raw.decode("utf-8-sig")) or {}
+        doc = load_yaml(raw.decode("utf-8-sig")) or {}
         if not isinstance(doc, dict):
             raise ToolError(f"the winget manifest of {pid} is not readable.")
         doc["Installers"] = merged_installers(doc)
