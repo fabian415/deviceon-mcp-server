@@ -25,6 +25,7 @@ from ...client import DeviceOnError
 from ...deps import Deps
 from ..common.devices import agent_id, device_ref, get_device_checked, ms_to_local_iso
 from . import codes
+from ...os_login import remember
 from .device_image import read_os_image
 
 MAX_GROUPS = 50
@@ -426,10 +427,12 @@ def is_failure(ev: dict) -> bool:
     return sev.startswith("err") and name != "SUCCESS"
 
 
-async def get_ota_status(deps: Deps, did: int, history_days: int = 7) -> dict:
+async def get_ota_status(deps: Deps, did: int, history_days: int = 7,
+                         os_user: str | None = None, os_password: str | None = None) -> dict:
     history_days = max(1, min(history_days, 90))
     dev = await get_device_checked(deps, did)
     aid = agent_id(dev)
+    remember(deps, aid, os_user, os_password)
     notes: list[str] = []
     out: dict[str, Any] = {"device": {**device_ref(dev), "agent_version": dev.get("version")}}
     lock = dev.get("lock")
@@ -549,7 +552,8 @@ async def _newest_job(deps: Deps, aid: str, since_ms: int, pkg_name: str | None)
 
 
 async def wait_for_ota_completion(deps: Deps, did: int, pkg_name: str | None = None, timeout_sec: int = 1800,
-                                  poll_sec: int = 15, progress=None, since_ms: int | None = None) -> dict:
+                                  poll_sec: int = 15, progress=None, since_ms: int | None = None,
+                                  os_user: str | None = None, os_password: str | None = None) -> dict:
     """since_ms: only jobs that started at/after this time count (default: the last 10 minutes). A caller that
     runs install and then uninstall of the same package passes the uninstall's start, so the install's result
     is not taken for the uninstall's."""
@@ -558,6 +562,7 @@ async def wait_for_ota_completion(deps: Deps, did: int, pkg_name: str | None = N
     start = deps.now_ms()
     since = start - WAIT_LOOKBACK_MS if since_ms is None else since_ms
     dev = await get_device_checked(deps, did)
+    remember(deps, agent_id(dev), os_user, os_password)
     aid = agent_id(dev)
     seen: list[dict] = []        # distinct (status, percent) steps, for the report
     last: dict | None = None     # newest running item
@@ -598,7 +603,7 @@ async def wait_for_ota_completion(deps: Deps, did: int, pkg_name: str | None = N
                        "Installed; the device is still offline (restarting?). Call wait_for_device_online(did, "
                        "timeout_sec=3600): after an OS image update the first boot can take up to an hour."
                        if ok else "Call diagnose_ota_failure(did) for the cause and the fix.")
-                os_image = await read_os_image(deps, dev) if ok else None
+                os_image = await read_os_image(deps, dev, retry="get_ota_status") if ok else None
                 return report(job["result"], finished=True, job=job, next_step=nxt,
                               **({"os_image": os_image} if os_image else {}))
             if waited - idle_since >= RESULT_GRACE_SEC and dev.get("connected"):

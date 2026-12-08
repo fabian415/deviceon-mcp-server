@@ -14,6 +14,7 @@ from pydantic import Field
 
 from ...actions import register_action, request_annotations
 from ...deps import Deps
+from ...os_login import OS_PASSWORD_DOC, OS_USER_DOC
 from ...remote_exec import MAX_SCRIPT
 from . import command
 
@@ -35,6 +36,8 @@ def register(mcp: FastMCP, deps: Deps) -> None:
                         "needed for anything about their windows, e.g. Get-Process ... Responding/MainWindowTitle.")] = "system",
         timeout_sec: Annotated[int, Field(description="How long to wait for the output (5-300)")] = 60,
         reason: Annotated[str, Field(description="Why this script is needed; shown to the user")] = "",
+        os_user: Annotated[str | None, Field(description=OS_USER_DOC)] = None,
+        os_password: Annotated[str | None, Field(description=OS_PASSWORD_DOC)] = None,
     ) -> dict:
         """Prepare running a script you wrote on a device. Does NOT run it yet.
 
@@ -44,4 +47,5 @@ def register(mcp: FastMCP, deps: Deps) -> None:
         confirm_action only after an explicit yes. Encoded commands are refused. Returns the
         script's output (as text) after confirmation.
         """
-        return await command.request_run_command(deps, did, script, shell, run_as, timeout_sec, reason)
+        return await command.request_run_command(deps, did, script, shell, run_as, timeout_sec, reason,
+                                                 os_user, os_password)

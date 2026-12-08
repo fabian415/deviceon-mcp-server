@@ -36,6 +36,35 @@ def _mszip(data: bytes) -> bytes:
             + struct.pack("<QI", len(data), len(block)) + block)
 
 
+def _deb(pkg: str = "contoso-editor", arch: str = "amd64", version: str = "4.2.1") -> bytes:
+    """A minimal .deb: ar archive with debian-binary, control.tar.gz (control file) and an empty data part."""
+    import tarfile
+
+    control = f"Package: {pkg}\nVersion: {version}\nArchitecture: {arch}\nDescription: test\n".encode()
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        ti = tarfile.TarInfo("./control")
+        ti.size = len(control)
+        tf.addfile(ti, io.BytesIO(control))
+    out = b"!<arch>\n"
+    for name, data in (("debian-binary", b"2.0\n"), ("control.tar.gz", buf.getvalue()), ("data.tar.gz", b"x")):
+        out += f"{name + '/':<16}{0:<12}{0:<6}{0:<6}{100644:<8}{len(data):<10}`\n".encode() + data
+        out += b"\n" if len(data) % 2 else b""
+    return out
+
+
+def _tgz(files: dict[str, bytes]) -> bytes:
+    import tarfile
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name, data in files.items():
+            ti = tarfile.TarInfo(name)
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+    return buf.getvalue()
+
+
 def _png(size: int = 64) -> bytes:
     from PIL import Image
 
@@ -51,6 +80,9 @@ class FakeWinget:
         self.tmp = tmp_path
         self.installer = b"MZ" + os.urandom(4096)
         self.msi = b"\xd0\xcf\x11\xe0" + os.urandom(4096)
+        self.msi86 = b"\xd0\xcf\x11\xe0" + os.urandom(2048)
+        self.deb = {"x64": _deb(arch="amd64"), "arm64": _deb(arch="arm64")}
+        self.tgz = _tgz({"editor/bin/contoso-editor": b"#!/bin/sh\necho hi\n"})
         self.icon = _png()
         self.manifest = {
             "PackageIdentifier": WID, "PackageVersion": VER, "PackageName": "Contoso Editor",
@@ -69,6 +101,9 @@ class FakeWinget:
                  "InstallerSha256": hashlib.sha256(self.msi).hexdigest()},
                 {"Architecture": "arm64", "InstallerType": "zip", "InstallerUrl": "https://dl.contoso.example/e.zip",
                  "InstallerSha256": "00" * 32},
+                {"Architecture": "x86", "InstallerType": "wix", "ProductCode": "{99999999-2222-3333-4444-555555555555}",
+                 "InstallerUrl": "https://dl.contoso.example/editor-4.2.1-x86.msi",
+                 "InstallerSha256": hashlib.sha256(self.msi86).hexdigest()},
             ],
             "ManifestType": "merged",
         }
@@ -118,6 +153,14 @@ class FakeWinget:
             return httpx.Response(200, content=self.installer)
         if url == "https://dl.contoso.example/editor-4.2.1-x64.msi":
             return httpx.Response(200, content=self.msi + (b"!" if self.tamper_installer else b""))
+        if url == "https://dl.contoso.example/editor-4.2.1-x86.msi":
+            return httpx.Response(200, content=self.msi86)
+        if url == "https://dl.contoso.example/contoso-editor_4.2.1_amd64.deb":
+            return httpx.Response(200, content=self.deb["x64"])
+        if url == "https://dl.contoso.example/contoso-editor_4.2.1_arm64.deb":
+            return httpx.Response(200, content=self.deb["arm64"])
+        if url == "https://dl.contoso.example/editor-linux-x64.tar.gz":
+            return httpx.Response(200, content=self.tgz)
         if url == "https://cdn.winget.microsoft.com/icons/abc.png":
             return httpx.Response(200, content=self.icon)
         if self.choco and req.url.host == "community.chocolatey.org" and req.url.path == "/api/v2/Search()":
@@ -243,7 +286,7 @@ def test_package_format(tmp_path):
 
 def test_scripts_by_installer_type(wg):
     m = {**wg.manifest, "Installers": winget.merged_installers(wg.manifest)}
-    nsis, msi, zipped = m["Installers"]
+    nsis, msi, zipped, _msi86 = m["Installers"]
     assert nsis["InstallerSwitches"] == {"Custom": "/NOPLUGINS"}     # root default merged in
     s = scripts.build_scripts(m, nsis, "editor.exe")
     assert 'start "" /wait "editor.exe" /S /NOPLUGINS\r\n' in s["install.bat"]
@@ -291,8 +334,8 @@ async def test_search_and_source(pdeps, wg):
     assert src["version"] == VER and src["deviceon_version"] == VER and src["publisher"] == "Contoso Ltd."
     assert src["other_versions"] == ["4.1.0"] and src["license"] == "MIT" and src["has_icon"]
     assert src["suggested"]["app_id"] == "ContosoEditor" and src["suggested"]["app_id_free"] is True
-    assert src["suggested"]["deviceon_os_tags"]["x64"][0]["tag"] == "win,x64"
-    assert [i["publishable"] for i in src["installers"]] == [True, True, False]
+    assert src["suggested"]["deviceon_os_tags"]["x64"][0]["tag"] == "win,x64,x86"   # title arch, not tokens
+    assert [i["publishable"] for i in src["installers"]] == [True, True, False, True]
     assert "zh-TW" in src["notes"][0]
     # the index is cached: a second lookup downloads no new index
     n = wg.downloads.count(winget.INDEX_URL)
@@ -330,7 +373,7 @@ async def test_publish_flow(pdeps, fake, wg):
                         "type": "APP (application)", "public": False}
     assert s["source"]["installer"] == "x64 wix" and s["source"]["sha256_check"] == "matches the winget manifest"
     assert s["source"]["signature"] == "Valid, CN=Contoso Ltd."
-    assert s["package"]["operating_system"] == "Windows (x64) [win,x64]"
+    assert s["package"]["operating_system"] == "Windows (x64) [win,x64,x86]"
     assert s["package"]["repository"] == "Factory Repo (id 2)"
     assert s["store_entry"]["company"] == "NEW: Contoso Ltd."
     assert s["store_entry"]["support_contact"] == "Support Desk <support@example.com>"   # first contact
@@ -342,7 +385,7 @@ async def test_publish_flow(pdeps, fake, wg):
     out = await actions.confirm_action(pdeps, res["confirm_token"])
     assert out["status"] == "published" and out["app_id"] == "ContosoEditor"
     up = fake.pub_uploads[0]
-    assert up["stgId"] == 2 and up["parse"] == "SUCCESS" and up["name"].startswith("ContosoEditor(win,x64)-v4.2.1-")
+    assert up["stgId"] == 2 and up["parse"] == "SUCCESS" and up["name"].startswith("ContosoEditor(win,x64,x86)-v4.2.1-")
     z = zipfile.ZipFile(io.BytesIO(up["content"]))
     assert z.read("ContosoEditor/editor-4.2.1-x64.msi") == wg.msi
     assert fake.pub_status_calls >= 3                               # followed the async upload to UPLOAD_END
@@ -391,7 +434,7 @@ async def test_publish_refusals(pdeps, fake, wg):
     with pytest.raises(ToolError, match="operating system 'android' not found"):
         await _request(pdeps, os_tag="android")
     wg.tamper_installer = True
-    with pytest.raises(ToolError, match="does not match the SHA-256"):
+    with pytest.raises(ToolError, match="does not match the expected SHA-256"):
         await _request(pdeps)
     assert not fake.pub_uploads
 
@@ -523,13 +566,13 @@ async def test_publish_new_version(pdeps, fake, wg):
     _existing_app(fake)
     res = await publish.request_publish_version(pdeps, "ContosoEditor", WID, changelog="修正錯誤")
     s = res["summary"]
-    assert s["app"]["version"] == "4.1.0 -> 4.2.1" and s["package"]["operating_system"] == "Windows (x64) [win,x64]"
+    assert s["app"]["version"] == "4.1.0 -> 4.2.1" and s["package"]["operating_system"] == "Windows (x64) [win,x64,x86]"
     assert s["changelog"] == "修正錯誤" and set(s["scripts"]) == {"install.bat", "uninstall.bat"}
     assert not fake.pub_uploads
     out = await actions.confirm_action(pdeps, res["confirm_token"])
     assert out["status"] == "version_published" and "store_entry_error" not in out
     up = fake.pub_uploads[0]
-    assert up["parse"] == "SUCCESS" and up["name"].startswith("ContosoEditor(win,x64)-v4.2.1-")
+    assert up["parse"] == "SUCCESS" and up["name"].startswith("ContosoEditor(win,x64,x86)-v4.2.1-")
     q, form = fake.pub_patches[0]
     assert q == {"stgId": "2", "groupType": "ContosoEditor"}
     assert set(form) == {"version", "lastupdate"} and form["version"] == "4.2.1"   # like the Portal: nothing else
@@ -741,4 +784,145 @@ async def test_icon_from_chocolatey_same_app_only(pdeps, wg):
     assert "https://icons.example/editor.png" in wg.downloads
     assert "https://icons.example/other.png" not in wg.downloads and "https://icons.example/pro.png" not in wg.downloads
     assert not any(u.startswith("https://contoso.example") for u in wg.downloads)   # website not needed
+
+
+# ---- several operating systems and Linux ----------------------------------------------------------
+
+from deviceon_mcp.tools.publish import linux, targets  # noqa: E402
+
+REAL_TAGS = [
+    {"tag": "win,x64,x86", "title": "Windows (x64)"}, {"tag": "win,x86", "title": "Windows (x86)"},
+    {"tag": "ubuntu22.04,x64", "title": "Ubuntu 22 (x86_64)"}, {"tag": "ubuntu24.04,x64", "title": "Ubuntu 24 (x86_64)"},
+    {"tag": "aarch64,arm,ubuntu20.04", "title": "Ubuntu 20 (aarch64)"},
+    {"tag": "arm,jetson,nvidia,risc,ubuntu22", "title": "Ubuntu 22 (aarch64)"},
+    {"tag": "centos7.7.1908,x64", "title": "CentOS 7 (x86_64)"}, {"tag": "x64,yocto", "title": "Poky 3 (x86_64)"},
+    {"tag": "android10,x86", "title": "Android 10 (x86)"}, {"tag": "jetson,nvidia,risc,ubuntu", "title": "jetson"},
+]
+
+
+def test_target_classification_on_real_tags():
+    by_tag = {t["tag"]: targets.to_target(t) for t in REAL_TAGS}
+    assert (by_tag["win,x64,x86"].os, by_tag["win,x64,x86"].arch) == ("windows", "x64")   # title, not the x86 token
+    assert by_tag["win,x86"].arch == "x86" and by_tag["ubuntu22.04,x64"].os == "deb"
+    assert by_tag["aarch64,arm,ubuntu20.04"].arch == "arm64" and by_tag["centos7.7.1908,x64"].os == "rpm"
+    assert by_tag["x64,yocto"].os == "linux" and by_tag["android10,x86"].os == "android"
+    assert by_tag["jetson,nvidia,risc,ubuntu"].arch is None
+    pick = lambda w: [t.tag for t in targets.resolve(REAL_TAGS, w)]  # noqa: E731
+    assert pick(["windows-x86"]) == ["win,x86"] and pick(["windows-x64"]) == ["win,x64,x86"]
+    assert pick(["linux-x64"]) == ["ubuntu22.04,x64", "ubuntu24.04,x64"]               # no CentOS, no Yocto
+    assert pick(["linux-arm64"]) == ["aarch64,arm,ubuntu20.04", "arm,jetson,nvidia,risc,ubuntu22"]
+    assert pick(["CentOS 7 (x86_64)", "windows-x64", "win,x64,x86"]) == ["centos7.7.1908,x64", "win,x64,x86"]
+    with pytest.raises(ToolError, match="not found"):
+        targets.resolve(REAL_TAGS, ["solaris"])
+
+
+async def test_publish_windows_x64_and_x86_in_one_group(pdeps, fake, wg):
+    res = await _request(pdeps, target_list=["windows-x64", "windows-x86"])
+    s = res["summary"]
+    assert s["package"]["file"].startswith("ContosoEditor-group-v4.2.1-")
+    assert s["package"]["operating_systems"] == ["Windows (x64) [win,x64,x86]", "Windows (x86) [win,x86]"]
+    assert [p.split("-v")[0] for p in s["package"]["packages"]] == ["ContosoEditor(win,x64,x86)", "ContosoEditor(win,x86)"]
+    assert [x["installer"] for x in s["source"]["per_os"]] == ["x64 wix", "x86 wix"]
+    assert set(s["scripts"]) == {"Windows (x64) [win,x64,x86]", "Windows (x86) [win,x86]"}
+    assert any("2 operating systems in one upload" in w for w in res["warnings"])
+    await actions.confirm_action(pdeps, res["confirm_token"])
+    up = fake.pub_uploads[0]
+    assert up["name"] == s["package"]["file"] and up["parse"] == "SUCCESS"     # group checked member by member
+    z = zipfile.ZipFile(io.BytesIO(up["content"]))
+    x86 = zipfile.ZipFile(io.BytesIO(z.read(next(n for n in z.namelist() if "(win,x86)" in n))))
+    assert x86.read("ContosoEditor/editor-4.2.1-x86.msi") == wg.msi86
+    assert "{99999999-2222-3333-4444-555555555555}" in x86.read("ContosoEditor/uninstall.bat").decode()
+
+
+async def test_publish_linux_only_from_deb(pdeps, fake, wg):
+    src = {"method": "deb",
+           "url": {"x64": "https://dl.contoso.example/contoso-editor_4.2.1_amd64.deb",
+                   "arm64": "https://dl.contoso.example/contoso-editor_4.2.1_arm64.deb"},
+           "sha256": {"x64": hashlib.sha256(wg.deb["x64"]).hexdigest(),
+                      "arm64": hashlib.sha256(wg.deb["arm64"]).hexdigest()}}
+    res = await _request(pdeps, winget_id=None, version="4.2.1", company="Contoso Ltd.",
+                         homepage="https://contoso.example", target_list=["linux-x64", "linux-arm64"],
+                         linux_source=src)
+    s = res["summary"]
+    assert s["package"]["operating_systems"] == ["Ubuntu 20 (x86_64) [ubuntu20.04,x64]",
+                                                 "Ubuntu 22 (x86_64) [ubuntu22.04,x64]",
+                                                 "Ubuntu 20 (aarch64) [aarch64,arm,ubuntu20.04]"]
+    per_os = s["source"]["per_os"]
+    assert per_os[0]["deb"] == {"Package": "contoso-editor", "Version": "4.2.1", "Architecture": "amd64"}
+    assert per_os[2]["deb"]["Architecture"] == "arm64" and per_os[0]["sha256_check"] == "matches the given SHA-256"
+    scr = s["scripts"]["Ubuntu 22 (x86_64) [ubuntu22.04,x64]"]
+    assert "PKG='contoso-editor'" in scr["uninstall.sh"] and "FILE=" not in scr["uninstall.sh"]   # self-contained
+    assert "apt-get install $APT_OPTS \"./$FILE\"" in scr["install.sh"] and "\r" not in scr["install.sh"]
+    await actions.confirm_action(pdeps, res["confirm_token"])
+    up = fake.pub_uploads[0]
+    assert up["parse"] == "SUCCESS" and up["name"].startswith("ContosoEditor-group-v4.2.1-")
+    z = zipfile.ZipFile(io.BytesIO(up["content"]))
+    inner = zipfile.ZipFile(io.BytesIO(z.read(next(n for n in z.namelist() if "aarch64" in n))))
+    assert inner.read("ContosoEditor/contoso-editor_4.2.1_arm64.deb") == wg.deb["arm64"]
+    info = inner.getinfo("ContosoEditor/install.sh")
+    assert (info.external_attr >> 16) & 0o777 == 0o755
+    deploy = inner.read("Deploy.xml").decode()
+    assert "ContosoEditor/install.sh" in deploy and "ContosoEditor/uninstall.sh" in deploy
+    assert fake.pub_details[0]["comName"] == "Contoso Ltd."
+
+
+async def test_publish_windows_plus_ubuntu_from_apt(pdeps, fake):
+    res = await _request(pdeps, target_list=["windows-x64", "ubuntu22.04,x64"],
+                         linux_source={"method": "apt", "package": "contoso-editor"})
+    s = res["summary"]
+    assert len(s["package"]["packages"]) == 2 and s["source"]["per_os"][1]["method"] == "apt"
+    scr = s["scripts"]["Ubuntu 22 (x86_64) [ubuntu22.04,x64]"]
+    assert "apt-get install $APT_OPTS 'contoso-editor'" in scr["install.sh"] and "apt-get update" in scr["install.sh"]
+    await actions.confirm_action(pdeps, res["confirm_token"])
+    z = zipfile.ZipFile(io.BytesIO(fake.pub_uploads[0]["content"]))
+    ub = zipfile.ZipFile(io.BytesIO(z.read(next(n for n in z.namelist() if "ubuntu22.04" in n))))
+    assert sorted(ub.namelist()) == ["ContosoEditor/install.sh", "ContosoEditor/uninstall.sh", "Deploy.xml"]
+
+
+async def test_linux_refusals_and_warnings(pdeps, wg):
+    with pytest.raises(ToolError, match="need linux_source"):
+        await _request(pdeps, target_list=["ubuntu22.04,x64"])
+    with pytest.raises(ToolError, match="not Debian/Ubuntu; method 'apt' needs dpkg"):
+        await _request(pdeps, target_list=["centos7.7.1908,x64"], linux_source={"method": "apt", "package": "putty"})
+    with pytest.raises(ToolError, match="Windows targets need winget_id"):
+        await _request(pdeps, winget_id=None, version="1.0.0", company="C", target_list=["windows-x64"])
+    with pytest.raises(ToolError, match="is for arm64, but .* is amd64"):
+        await _request(pdeps, target_list=["ubuntu22.04,x64"], linux_source={
+            "method": "deb", "url": "https://dl.contoso.example/contoso-editor_4.2.1_arm64.deb"})
+    with pytest.raises(ToolError, match="no URL for arm64"):
+        await _request(pdeps, target_list=["linux-arm64"], linux_source={
+            "method": "deb", "url": {"x64": "https://dl.contoso.example/contoso-editor_4.2.1_amd64.deb"}})
+    res = await _request(pdeps, target_list=["ubuntu22.04,x64"], linux_source={
+        "method": "deb", "url": "https://dl.contoso.example/contoso-editor_4.2.1_amd64.deb"})
+    assert res["summary"]["source"]["sha256_check"] == "NOT VERIFIED (no sha256 given)"
+    assert any("without an expected SHA-256" in w for w in res["warnings"])
+
+
+async def test_tar_method_on_any_linux(pdeps, wg):
+    res = await _request(pdeps, target_list=["centos7.7.1908,x64"], linux_source={
+        "method": "tar", "url": "https://dl.contoso.example/editor-linux-x64.tar.gz",
+        "sha256": hashlib.sha256(wg.tgz).hexdigest(), "bin": "editor/bin/contoso-editor"})
+    scr = res["summary"]["scripts"]
+    assert "DEST='/opt/deviceon-apps/ContosoEditor'" in scr["install.sh"]
+    assert "LINK='/usr/local/bin/contoso-editor'" in scr["uninstall.sh"] and "FILE=" not in scr["uninstall.sh"]
+    with pytest.raises(ToolError, match="relative path"):
+        linux.validate({"method": "tar", "url": "https://x", "bin": "../etc/passwd"})
+
+
+def test_linux_scripts_parse_with_sh(tmp_path):
+    import shutil
+    import subprocess
+
+    sh = shutil.which("sh")
+    if not sh:
+        pytest.skip("no sh on this machine")
+    cases = [({"method": "apt", "package": "putty", "apt_version": "0.81-1"}, None, None),
+             ({"method": "deb", "url": "https://x/y.deb"}, "y.deb", "y-pkg"),
+             ({"method": "tar", "url": "https://x/y.tgz", "bin": "a/b"}, "y.tgz", None)]
+    for src, fname, pkg in cases:
+        for name, text in linux.build_scripts(src, "It's an app 1.0", "App", fname, pkg).items():
+            f = tmp_path / f"{src['method']}_{name}"
+            f.write_bytes(text.encode("utf-8"))
+            r = subprocess.run([sh, "-n", str(f)], capture_output=True, text=True)
+            assert r.returncode == 0, (f.name, r.stderr)
 

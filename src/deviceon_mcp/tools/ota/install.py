@@ -27,6 +27,7 @@ from ...deps import Deps
 from ..common.devices import agent_id, device_ref, get_device_checked, require_online
 from . import codes
 from .checks import check_ota_readiness
+from ...os_login import remember
 from .device_image import read_os_image
 from .status import RUNNING, _AGENT_TYPE, list_entry
 
@@ -54,8 +55,8 @@ async def _resolve(deps: Deps, dev: dict, pkg_name: str) -> dict:
             continue
         offered.append(p.get("pkgName"))
         if p.get("pkgName") == pkg_name:
-            os_image = await read_os_image(deps, dev)
-            return {"kind": "image", "stg_id": p.get("stgId"), "pkg_owner_id": p.get("pkgOwnerId", 0),
+            os_image = await read_os_image(deps, dev, retry="request_ota_install") or {}
+            return {"kind": "image", "os_image_error": os_image if os_image.get("error") else None, "stg_id": p.get("stgId"), "pkg_owner_id": p.get("pkgOwnerId", 0),
                     "from_version": (os_image or {}).get("version") or img.get("current_version") or None,
                     "to_version": p.get("target_version") or p.get("pkgVersion"),
                     "verified_package": p.get("isVerified")}
@@ -93,13 +94,15 @@ async def _resolve(deps: Deps, dev: dict, pkg_name: str) -> dict:
                        "No update is available for it (see check_ota_readiness / list_ota_candidates)."))
 
 
-async def request_ota_install(deps: Deps, did: int, pkg_name: str, reason: str = "") -> dict:
+async def request_ota_install(deps: Deps, did: int, pkg_name: str, reason: str = "",
+                              os_user: str | None = None, os_password: str | None = None) -> dict:
     pkg_name = (pkg_name or "").strip()
     if not pkg_name:
         raise ToolError("pkg_name is required: the full package name from check_ota_readiness "
                         "(available_updates.updates[].pkg_name or image.installable_packages[].pkg_name).")
     dev = await get_device_checked(deps, did)
     require_online(dev, "an OTA install")
+    remember(deps, agent_id(dev), os_user, os_password)
     pkg = await _resolve(deps, dev, pkg_name)
     if pkg["stg_id"] is None:
         raise ToolError(f"the server did not report which storage holds '{pkg_name}'; install it from the Portal.")
@@ -124,6 +127,8 @@ async def request_ota_install(deps: Deps, did: int, pkg_name: str, reason: str =
         "readiness": readiness["verdict"],
         "reason": reason or None,
     }
+    if pkg.get("os_image_error"):
+        summary["installed_image"] = pkg["os_image_error"]   # current version unknown (e.g. needs_os_login)
     params = {"did": did, "agent_id": agent_id(dev), "pkg_name": pkg_name, "stg_id": pkg["stg_id"],
               "pkg_owner_id": pkg["pkg_owner_id"], "kind": pkg["kind"]}
     # Image installs and anything the readiness check warned about always need an explicit yes.

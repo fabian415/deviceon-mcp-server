@@ -37,7 +37,7 @@ AI Agent (OpenClaw)  ──MCP──▶  DeviceOn MCP Server  ──REST /rmm/v1
 | rules | `list_alert_rules` | 讀 | `GET /v1/rule-engines?agentId=` |
 | rules | `request_set_alert_rule`（`sensor`: `cpu` / `memory` / `temperature` / `<plugin>:<sensorId>`；`above`／`below`） | 讀（只發 token） | `latestdata?sensorId=`（目前值）+ 讀現有規則 → 確認後 `POST /v1/rule-engines` |
 | rules | `request_delete_alert_rule` | 讀（只發 token） | 確認後 `DELETE /v1/rule-engines/{id}?agentId=`（只移除這台） |
-| remote | `request_run_command` | 讀（只發 token） | 確認後經遠端終端機（SYSTEM）或 Launch Remote Process（使用者） |
+| remote | `request_run_command` | 讀（只發 token） | 確認後經遠端終端機（Windows：SYSTEM；Linux：用戶提供的 OS 帳號）或 Launch Remote Process（使用者） |
 | ota | `list_ota_candidates`（`kind`: `agent` / `app` / `image` / `any`；哪些裝置有更新可裝） | 讀 | `GET /v1/devicegroups/devices`（`upgrade`、`upgradeapp`、`upgradeimg`）＋ `GET /otadevicemanager/group/{gid}/devices`（`newPackageCnt`）＋ `GET /packagecontrol/device/packages/install`（各套件版本） |
 | ota | `list_installable_devices`（指定套件，伺服器會提供給哪些裝置） | 讀 | `GET /otadevicemanager/group/{gid}/devices/caninstall` |
 | ota | `get_ota_status`（進行中的更新與進度、排程、鎖定、歷史） | 讀 | `/upgradecontrol/bydevice/install/status`、`/schedulecontrol/somedevice/schedule`、`/upgradecontrol/bydevice/summary`（失敗時改讀 OTA 事件） |
@@ -225,9 +225,25 @@ AI Agent (OpenClaw)  ──MCP──▶  DeviceOn MCP Server  ──REST /rmm/v1
 - **上傳是非同步的**：`POST /packagecontrol/package` 只代表伺服器收下了，接著解析 zip、上傳到儲存庫、寫 DB。工具會輪詢 `byname/package/uploadstatus`，看到 `UPLOAD_END` 且 `SUCCESS` 才送 `POST /packagecontrol/package/detail`（標題、描述、分類、關鍵字、提供者、技術支援、icon）。解析失敗（例如 `PACKAGE_INVALID`）就停下，不建立應用程式資訊。
 - **一律人工確認**：`DEVICEON_AUTO_CONFIRM=all` 也不會自動上架。按下確認時會再檢查 zip 的 md5 有沒有變，以及 app id 是不是剛好被別人用掉。
 - 上架後可以接著 `list_installable_apps(did)` → `request_app_install(did, app=<app id>)` 找一台測試機試裝。
-- **限制**：只支援 Windows、一個套件一個作業系統。
+- **作業系統**：見下方「多作業系統與 Linux」。Android 等其他系統不支援。
 - **需要外網**：MCP server 那台主機要能連 `cdn.winget.microsoft.com` 和廠商的下載網址；安裝檔快取在 `DEVICEON_PUBLISH_CACHE_DIR`（預設 `%LOCALAPPDATA%\deviceon-mcp`），同一個 SHA-256 不會重複下載。
 - **授權**：摘要會列出 manifest 的 License；看起來是專有／免費軟體／試用版等不一定能再散佈的授權時，會加上警告。
+
+#### 多作業系統與 Linux（第二期）
+
+- **`targets`**（`request_publish_app`／`request_publish_version`）：一個目標打一個套件，有多個就跟 Portal 一樣包成 `<app id>-group-v<版本>-<md5>.zip` 一次上傳（`AddNewApp.vue` 的 `zipFiles`；伺服器的 `PackageGroupFileUnzip` 只取最上層的各 OS zip 逐一解析，上傳狀態用 group 檔名回報，全部完成才是 `UPLOAD_END`）。
+  - `windows-x64`／`windows-x86`／`windows-arm64`：該架構的 Windows tag，安裝檔照舊取自 winget。
+  - `linux-x64`／`linux-arm64`：**所有** Debian/Ubuntu 該架構的 tag（DeviceOn 的 tag 按發行版本切，實際伺服器的 `linux-x64` 有 8 個：ubuntu16.04～26.04、`jelinaos,x64`、`8720,risc,rom,ubuntu,x64`…），每個 tag 一個套件，裝置才收得到。
+  - 也可以直接寫 tag 或標題（`ubuntu22.04,x64`、`CentOS 7 (x86_64)`），`list_publish_options` 會列出。
+  - **架構以標題括號為準**：實際伺服器的 Windows x64 tag 是 `win,x64,x86`（標題 Windows (x64)），x86 是 `win,x86`；只看 tag 的字，x86 會同時對到兩個。
+  - 預設：新增 app 是 `windows-<architecture>`；新增版本沿用 app 目前的平台。
+- **Linux（`linux_source`）**，腳本是 POSIX `sh`、LF 換行、在 zip 裡標成可執行（0755），由 agent 以 root 執行（尚未在實機驗證 agent 怎麼呼叫 .sh）：
+  - `{"method": "apt", "package": "putty"[, "apt_version": "0.81-1"]}`：套件裡沒有檔案，裝置用自己的 apt 套件庫安裝（需要裝置能連到套件庫；不指定 `apt_version` 就是套件庫當時的版本）。
+  - `{"method": "deb", "url": ... , "sha256": ...}`：官方 .deb 放進套件，`apt-get install ./x.deb` 自動補相依套件（舊版 apt 改用 `dpkg -i` + `apt-get -f install`）。`url`／`sha256` 可以依架構給 `{"x64": ..., "arm64": ...}`。工具會讀 .deb 的 control 檔取得 dpkg 套件名稱，並檢查 .deb 的架構跟目標相符（`control.tar.zst` 讀不了時要給 `package`）。沒給 `sha256` 也能做，但摘要會標「NOT VERIFIED」並警告。
+  - `{"method": "tar", "url": ..., "sha256": ..., "bin": "dir/program"}`：解壓到 `/opt/deviceon-apps/<app id>`，可選擇把一個程式連結到 `/usr/local/bin`。可用在任何 Linux（包括 CentOS、Yocto）；apt 和 deb 只能用在 Debian/Ubuntu 的目標。
+  - `install.sh` 裝完確認（`dpkg-query` 狀態是 `install ok installed`，或目錄有內容），沒有就 exit 2；`uninstall.sh` 只靠 dpkg 套件名稱或安裝目錄，**不依賴套件裡的其他檔案**（解除安裝時 agent 只剩這個腳本），移除後還在就 exit 4；沒安裝也回 0。apt/dpkg 最多等 10 分鐘的 dpkg 鎖（unattended-upgrades）。
+  - **只有 Linux 的 app**：不給 `winget_id`，改給 `version`、`company`、`homepage`（提供者連結和找 icon 用）。
+- 用 deb／tar 加上 `linux-x64` 時，同一個檔案會在每個 Ubuntu tag 的套件裡各放一份，group 包會變大；檔案大時建議只選需要的 tag。
 
 #### 新增版本與刪除（第二期）
 
@@ -304,6 +320,21 @@ AI Agent (OpenClaw)  ──MCP──▶  DeviceOn MCP Server  ──REST /rmm/v1
 - **DeviceOn 的 Device Log（`/v1/devlog/requests`）在測試伺服器上不能用**：agent 每次都回 `500:Copyfile fail : Syntax or usage error (&d)`，應該是 Portal 的 Device Log 遠端儲存設定有問題，需要管理者檢查。所以 `fetch_device_log` 預設改用終端機查詢，`source=devlog` 保留為備用（檔案格式尚未驗證）。
 - 使用者 session 的執行結果會留在裝置的 Application 事件記錄裡（來源 WSH），本機使用者看得到。
 
+### Linux 裝置的遠端終端機（需要 OS 登入）
+
+已在實機（nvthorair075a1，Ubuntu 24.04，2026-12）驗證。Linux agent 的終端機在 PTY 上跑的是 `/bin/login`，開 session 就是 `<host> login:`，跟 Windows 直接給 SYSTEM 的 `cmd.exe` 不同。之前把指令放在第一個請求裡送出，在 Linux 上會被當成帳號，所以 `request_run_command`（`shell=sh`）和讀 `/etc/OEMInfo.ini` 在實機上從來沒有成功過。
+
+- **協定**（照 Portal 的 `WebShell.js`／ShellInABox）：先送 `{"reqId":1,"cmdstr":""}` 開 session，之後每次輸入都送 hex 編碼的 UTF-8（`ls` → `6C730D`），每則最多 2000 bytes。登入後等到 shell 提示字元（`$`／`#`），再送 `printf <begin>; 指令 ; printf <end>`，輸出取兩個標記之間的內容。標記用 `printf '%s%s
+'` 把兩半接起來，所以回顯的指令行（會依終端機寬度換行）不會被誤判成結束。
+- **帳密從哪裡來**（`os_login.py`），依序：
+  1. MCP server 記憶體裡這台裝置 30 分鐘內登入成功過的帳密；
+  2. **MCP elicitation 表單**：由客戶端直接問用戶，帳密只送到 MCP server，不會進到 AI 的對話；
+  3. 客戶端不支援表單時：工具回錯誤（OTA 工具則回 `os_image.needs_os_login` 和 `next_step`），請 AI 在對話裡問用戶，再用 `os_user`／`os_password` 參數重新呼叫（`request_run_command`、`get_ota_status`、`wait_for_ota_completion`、`request_ota_install` 都有這兩個參數）。這個做法會讓密碼出現在對話裡。
+- 帳密只存在記憶體，不寫檔、不寫 log，也不會放進確認 token 的參數（`actions.py` 會把參數寫進 audit log）。裝置拒絕登入時會清掉快取並再問一次，最多問兩次。映像檔 OTA 之後密碼可能被重設，這時就會再問一次。
+- 終端機一開就是 shell（不用登入）的 agent 也支援，這時不會問帳密。
+- `request_run_command` 在客戶端不支援表單、又沒有快取時，會先開一個 session 看要不要登入（不輸入任何東西），需要的話在發確認 token 之前就回錯誤，免得用戶確認之後才發現少了帳密。
+- **注意**：MCP 規格建議伺服器不要用 form elicitation 收敏感資訊。這裡是刻意的選擇，因為另一個做法（3）會讓密碼進到對話裡。如果之後 Linux agent 改成直接開 shell，就完全不需要帳密。
+
 ## 程式結構
 
 ```
@@ -315,7 +346,8 @@ src/deviceon_mcp/
 ├── analysis.py         # 週期偵測、相關係數（純 Python）
 ├── confirm_store.py    # 一次性確認 token
 ├── actions.py          # 共用的兩段式動作：issue_action / confirm_action
-├── terminal.py         # DeviceOn 遠端終端機 websocket client
+├── terminal.py         # DeviceOn 遠端終端機 websocket client（Windows cmd.exe、Linux login + hex 按鍵）
+├── os_login.py         # Linux 終端機的 OS 帳密：記憶體快取、elicitation 表單、對話裡詢問
 ├── remote_exec.py      # 遠端執行（SYSTEM / 使用者 session）、腳本審查
 ├── deps.py             # 共用依賴（client、terminal、clock、sleep，方便測試注入）
 └── tools/
@@ -326,7 +358,7 @@ src/deviceon_mcp/
     ├── logs/           # eventlog.py（Windows 事件記錄）、events.py（DeviceOn 事件）、shutdown.py（關機原因分析）
     ├── rules/          # engine.py（門檻告警規則：列出、設定、刪除）
     ├── ota/            # status.py（候選裝置、狀態、歷史）、checks.py（環境檢測、失敗診斷）、install.py（ota_control：單台更新）、apps.py（已安裝／可安裝 app、新 app 安裝、解除安裝）、codes.py（錯誤碼分類、事件解析）、codes_data.py（產生的錯誤碼表）
-    ├── publish/        # ota_publish：winget.py（索引、MSZIP、雜湊鏈）、scripts.py（單檔、自帶 PowerShell 的安裝／解除安裝腳本）、package.py（套件 zip 格式）、icon.py（winget／MSI／exe／官網圖示）、publish.py（上架、新版本、刪除、換 icon）、trial.py（測試機試裝與清理）
+    ├── publish/        # ota_publish：winget.py（索引、MSZIP、雜湊鏈）、scripts.py（單檔、自帶 PowerShell 的安裝／解除安裝腳本）、package.py（套件 zip 格式）、icon.py（winget／MSI／exe／官網圖示）、publish.py（上架、新版本、刪除、換 icon）、trial.py（測試機試裝與清理）、targets.py（OS tag 解析）、linux.py（Linux 腳本、.deb 解析）
     └── remote/         # command.py
 simulator/
 ├── windows/            # cpu_hog.exe（C#，build.bat 以內建 .NET Framework 4 編譯）

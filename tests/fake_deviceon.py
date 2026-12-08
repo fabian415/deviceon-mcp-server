@@ -159,8 +159,13 @@ class FakeDeviceOn:
         # App Store publishing (Add App): Portal choices, uploads and App Store entries received
         self.pub_storages = [{"id": 1, "storageName": "Master", "protocol": "Azure", "master": True},
                              {"id": 2, "storageName": "Factory Repo", "protocol": "FTP", "master": False}]
-        self.pub_tags = [{"tag": "win,x64", "title": "Windows (x64)", "deviceInfos": [{"agentId": AGENT_ID}]},
-                         {"tag": "ubuntu,x64", "title": "Ubuntu (x64)", "deviceInfos": []}]
+        # like a real server: the Windows x64 tag also contains x86; Linux tags per distro release
+        self.pub_tags = [{"tag": "win,x64,x86", "title": "Windows (x64)", "deviceInfos": [{"agentId": AGENT_ID}]},
+                         {"tag": "win,x86", "title": "Windows (x86)", "deviceInfos": []},
+                         {"tag": "ubuntu20.04,x64", "title": "Ubuntu 20 (x86_64)", "deviceInfos": []},
+                         {"tag": "ubuntu22.04,x64", "title": "Ubuntu 22 (x86_64)", "deviceInfos": []},
+                         {"tag": "aarch64,arm,ubuntu20.04", "title": "Ubuntu 20 (aarch64)", "deviceInfos": []},
+                         {"tag": "centos7.7.1908,x64", "title": "CentOS 7 (x86_64)", "deviceInfos": []}]
         self.pub_categories = [{"pcid": 1, "parentId": 0, "category": "tools", "title": "Tools", "description": "",
                                 "list": [{"pcid": 2, "parentId": 1, "category": "editor", "title": "Editor",
                                           "list": []}]}]
@@ -485,6 +490,14 @@ class FakeDeviceOn:
         import zipfile
 
         z = zipfile.ZipFile(io.BytesIO(content))
+        grp = re.fullmatch(r"(.+)-group-v([\d.]+)-([0-9a-f]{32})\.zip", name)
+        if grp:   # PackageGroupFileUnzip: top-level package zips, each parsed on its own
+            if grp.group(3) != hashlib.md5(content).hexdigest():
+                return "MD5_FAILED"
+            members = [n for n in z.namelist() if "/" not in n]
+            codes = {self._validate_pkg(n, z.read(n)) for n in members}
+            ok = members and codes == {"SUCCESS"} and all(n.startswith(grp.group(1) + "(") for n in members)
+            return "SUCCESS" if ok else "PACKAGE_INVALID"
         root = ET.fromstring(z.comment.decode("utf-8"))
         base = root.find("BaseSettings")
         ptype, ver, tags = base.findtext("PackageType"), base.findtext("Version"), base.findtext("Tags")
@@ -903,16 +916,34 @@ class FakeTerminal:
         self.autostart_result: dict = {}
         self.task_state: dict = {"exists": False}
         self.disabled: list[str] = []
+        # Linux terminal: (user, password) the device's /bin/login accepts; None = opens a shell directly
+        self.linux_login: tuple[str, str] | None = None
+        self.logins_tried: list[str] = []     # user names typed at login:
+        self.login_probes = 0                 # needs_login() calls
 
     @classmethod
     def _emit(cls, text: str) -> str:
         return cls.B64 + base64.b64encode(text.encode("utf-8")).decode()
 
-    async def run(self, agent_id, cmdline, timeout_sec=60, windows=True):
-        from deviceon_mcp.terminal import TerminalError, TerminalResult
+    async def needs_login(self, agent_id):
+        from deviceon_mcp.terminal import TerminalError
+        if self.fail:
+            raise TerminalError("terminal connection failed: refused")
+        self.login_probes += 1
+        return self.linux_login is not None
+
+    async def run(self, agent_id, cmdline, timeout_sec=60, windows=True, login=None):
+        from deviceon_mcp.terminal import LoginRequired, TerminalError, TerminalResult
         if self.fail:
             raise TerminalError("terminal connection failed: refused")
         assert agent_id in (AGENT_ID, RELAY_AGENT_ID)
+        assert windows or login is None or "***" in repr(login), "LinuxLogin must not print the password"
+        if not windows and self.linux_login is not None:
+            if login is None:
+                raise LoginRequired("the device's Linux terminal asks for an OS login")
+            self.logins_tried.append(login.user)
+            if (login.user, login.password) != self.linux_login:
+                raise LoginRequired(f"the device refused the OS login for user {login.user!r}", rejected=True)
         self.agents.append(agent_id)
         assert len(cmdline) <= 7_500, "websocket message would exceed the server's ~8 KB limit"
         script = cmdline

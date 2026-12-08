@@ -17,6 +17,7 @@ from pydantic import Field
 
 from ...actions import register_action, request_annotations
 from ...deps import Deps
+from ...os_login import OS_PASSWORD_DOC, OS_USER_DOC
 from . import apps, checks, images, install, status
 
 Did = Annotated[int, Field(description="Device id (did) from list_devices")]
@@ -98,15 +99,19 @@ def register(mcp: FastMCP, deps: Deps) -> None:
     async def get_ota_status(
         did: Did,
         history_days: Annotated[int, Field(description="How many days of OTA history to include (1-90)")] = 7,
+        os_user: Annotated[str | None, Field(description=OS_USER_DOC)] = None,
+        os_password: Annotated[str | None, Field(description=OS_PASSWORD_DOC)] = None,
     ) -> dict:
         """OTA status of one device: running updates with progress, OTA schedules, lock, and update history.
 
         History lists each OTA job (time, action, package, result, error, duration); last_failure is the
         newest failed or refused one. On a Linux device device.os_image is the installed OS image, read
         from /etc/OEMInfo.ini (version = OS_Distro + Officialbuild_Image_Version); use it, not the
-        package_base_version of list_ota_candidates, to tell which image the device runs. Read-only.
+        package_base_version of list_ota_candidates, to tell which image the device runs. Reading it needs the
+        device's OS login: the user may be asked with a form; if os_image.needs_os_login, follow its next_step.
+        Read-only.
         """
-        return await status.get_ota_status(deps, did, history_days)
+        return await status.get_ota_status(deps, did, history_days, os_user, os_password)
 
     @mcp.tool(annotations=_ro("Wait for OTA completion"))
     async def wait_for_ota_completion(
@@ -115,6 +120,8 @@ def register(mcp: FastMCP, deps: Deps) -> None:
         pkg_name: Annotated[str | None, Field(description="Only this package (prefix match); default: any OTA job")] = None,
         timeout_sec: Annotated[int, Field(description="Max wait (30-3600). Image updates can take 30+ minutes.")] = 1800,
         poll_sec: Annotated[int, Field(description="Seconds between checks (5-120)")] = 15,
+        os_user: Annotated[str | None, Field(description=OS_USER_DOC)] = None,
+        os_password: Annotated[str | None, Field(description=OS_PASSWORD_DOC)] = None,
     ) -> dict:
         """Follow an OTA job on one device until it ends, then return the result. Use right after an install
         was started (confirm_action of request_ota_install, or the Portal) instead of asking the user to check
@@ -127,7 +134,8 @@ def register(mcp: FastMCP, deps: Deps) -> None:
         async def progress(done: float, total: float, msg: str) -> None:
             await ctx.report_progress(done, total, msg)
 
-        return await status.wait_for_ota_completion(deps, did, pkg_name, timeout_sec, poll_sec, progress)
+        return await status.wait_for_ota_completion(deps, did, pkg_name, timeout_sec, poll_sec, progress,
+                                                   os_user=os_user, os_password=os_password)
 
     @mcp.tool(annotations=_ro("Get OTA job result"))
     async def get_ota_batch_result(
@@ -181,6 +189,8 @@ def register_control(mcp: FastMCP, deps: Deps) -> None:
                                                    "(available_updates.updates[].pkg_name, or "
                                                    "available_updates.image.installable_packages[].pkg_name)")],
         reason: Annotated[str, Field(description="Short justification shown to the user")] = "",
+        os_user: Annotated[str | None, Field(description=OS_USER_DOC)] = None,
+        os_password: Annotated[str | None, Field(description=OS_PASSWORD_DOC)] = None,
     ) -> dict:
         """Prepare an OTA install (agent, app or OS image update) on ONE device. Does NOT install anything.
 
@@ -190,7 +200,7 @@ def register_control(mcp: FastMCP, deps: Deps) -> None:
         installs restart the device). Show them to the user and call confirm_action only after an
         explicit yes. Also use it to retry a failed update. After it starts, call wait_for_ota_completion.
         """
-        return await install.request_ota_install(deps, did, pkg_name, reason)
+        return await install.request_ota_install(deps, did, pkg_name, reason, os_user, os_password)
 
     @mcp.tool(annotations=request_annotations(deps, apps.ACTION, "Request app install"))
     async def request_app_install(

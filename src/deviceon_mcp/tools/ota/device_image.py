@@ -17,7 +17,8 @@ Advantech images write /etc/OEMInfo.ini, for example:
 from __future__ import annotations
 
 from ...deps import Deps
-from ...remote_exec import RemoteExecError, _terminal, is_windows
+from ...os_login import OsLoginNeeded
+from ...remote_exec import RemoteExecError, _terminal, device_label, is_windows
 
 PATH = "/etc/OEMInfo.ini"
 # printf joins the halves so the marker never appears in the echoed command line.
@@ -56,17 +57,24 @@ def _summary(raw: dict) -> dict:
     return out
 
 
-async def read_os_image(deps: Deps, dev: dict, timeout_sec: int = 20) -> dict | None:
+async def read_os_image(deps: Deps, dev: dict, timeout_sec: int = 20, retry: str = "get_ota_status") -> dict | None:
     """{version, os_distro, image_version, ...} from the device, {"error": ...} when it could not be
-    read, or None when it does not apply (Windows, offline, no terminal plugin)."""
+    read, or None when it does not apply (Windows, offline, no terminal plugin).
+
+    The Linux terminal usually needs an OS login (os_login.py): the user may be asked with a form; without
+    one, the result is {"error", "needs_os_login": true, "next_step"} and the rest of the tool still works."""
     if is_windows(dev) or not dev.get("connected"):
         return None
     if "terminal" not in [p.get("plugin") for p in dev.get("plugins") or [] if isinstance(p, dict)]:
         return None
     try:
-        r = await _terminal(deps, dev.get("agentId") or dev["agentid"], _CMD, timeout_sec, windows=False)
+        r = await _terminal(deps, dev.get("agentId") or dev["agentid"], _CMD, timeout_sec, windows=False,
+                            device=device_label(dev), retry=retry)
     except RemoteExecError as ex:
         return {"error": f"could not read {PATH}: {ex}", "source": PATH}
+    except OsLoginNeeded as ex:
+        return {"error": f"could not read {PATH}: no OS login", "needs_os_login": True, "next_step": str(ex),
+                "source": PATH}
     text = r.output.replace("\r\n", "\n")
     at = text.find(_MARK)
     if at < 0:

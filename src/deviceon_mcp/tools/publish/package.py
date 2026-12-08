@@ -102,12 +102,19 @@ def build_package(out_dir: str, group_type: str, version: str, tag: str, platfor
         raise ToolError("an operating system tag is required.")
     today = today or datetime.now().strftime("%m/%d/%Y")
     os.makedirs(out_dir, exist_ok=True)
-    tmp = os.path.join(out_dir, f"{group_type}.building.zip")
+    tmp = os.path.join(out_dir, f"{group_type}.{re.sub(r'[^A-Za-z0-9]+', '_', tag)}.building.zip")
     comment = package_description(group_type, tag, platform_title, version, changelog, bool(remove_file), today)
     with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as z:
         for name, src in files.items():
             arc = f"{group_type}/{name}"
-            if isinstance(src, bytes):
+            if name.endswith(".sh"):
+                # shell scripts: Unix entry with rwxr-xr-x, so an unzip that keeps modes can run them directly
+                info = zipfile.ZipInfo(arc, date_time=datetime.now().timetuple()[:6])
+                info.create_system = 3
+                info.external_attr = 0o100755 << 16
+                info.compress_type = zipfile.ZIP_DEFLATED
+                z.writestr(info, src if isinstance(src, bytes) else open(src, "rb").read())
+            elif isinstance(src, bytes):
                 z.writestr(arc, src)
             else:
                 z.write(src, arc)
@@ -118,6 +125,22 @@ def build_package(out_dir: str, group_type: str, version: str, tag: str, platfor
     path = os.path.join(out_dir, name)
     os.replace(tmp, path)
     return {"path": path, "name": name, "md5": md5, "size": os.path.getsize(path)}
+
+
+def build_group(out_dir: str, group_type: str, version: str, packages: list[dict]) -> dict:
+    """The Portal's multi-OS upload (AddNewApp.vue zipFiles): the per-OS package zips at the top level of
+    '<groupType>-group-v<version>-<md5>.zip'. The server (PackageGroupFileUnzip) takes only top-level entries, parses
+    each package and reports the upload status under the group file's name."""
+    tmp = os.path.join(out_dir, f"{group_type}.group.building.zip")
+    with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_STORED) as z:   # the members are zips already
+        for p in packages:
+            z.write(p["path"], p["name"])
+    md5 = _md5(tmp)
+    name = f"{group_type}-group-v{version}-{md5}.zip"
+    path = os.path.join(out_dir, name)
+    os.replace(tmp, path)
+    return {"path": path, "name": name, "md5": md5, "size": os.path.getsize(path),
+            "members": [p["name"] for p in packages]}
 
 
 def verify_package(path: str, md5: str) -> None:

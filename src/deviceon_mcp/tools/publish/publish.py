@@ -34,7 +34,7 @@ from ...actions import issue_action
 from ...client import DeviceOnError
 from ...deps import Deps
 from . import icon as icons
-from . import package, scripts
+from . import linux, package, scripts, targets
 from .winget import Winget, version_key
 
 log = logging.getLogger("deviceon_mcp.publish")
@@ -46,11 +46,6 @@ WARNING = ("PUBLISHES THIRD-PARTY SOFTWARE to the DeviceOn App Store: once uploa
            "can push this installer to devices, where it runs with system rights. Check the source, the scripts "
            "and the license before saying yes.")
 
-_ARCH_TOKENS = {
-    "x64": {"x64", "amd64", "x86_64", "win64", "64bit"},
-    "x86": {"x86", "i386", "i686", "win32", "x32", "32bit"},
-    "arm64": {"arm64", "aarch64"},
-}
 _REDISTRIBUTION_RISK = re.compile(r"proprietary|freeware|commercial|shareware|eula|trial|all rights reserved", re.I)
 
 
@@ -100,17 +95,8 @@ def short_description(text: str) -> str:
 
 
 def match_os_tags(tags: list[dict], arch: str) -> list[dict]:
-    """DeviceOn OS tags that mean Windows on this architecture (by tag tokens, or by title like 'Windows (x64)')."""
-    want = _ARCH_TOKENS.get(arch, {arch})
-    out = []
-    for t in tags:
-        tokens = {x.strip().lower() for x in str(t.get("tag") or "").split(",") if x.strip()}
-        title = str(t.get("title") or "").lower()
-        is_win = any(x.startswith("win") for x in tokens) or "windows" in title
-        has_arch = bool(tokens & want) or any(f"({a})" in title or f" {a}" in title for a in want)
-        if is_win and has_arch:
-            out.append(t)
-    return out
+    """DeviceOn OS tags that mean Windows on this architecture (title arch first: 'win,x64,x86' is Windows x64)."""
+    return [t for t in tags if t.get("tag") and targets.tag_os(t) == "windows" and targets.tag_arch(t) == arch]
 
 
 def _tag_item(t: dict) -> dict:
@@ -166,43 +152,49 @@ async def _call(what: str, coro):
 
 # ---- installer download and checks --------------------------------------------------------------
 
-async def download_installer(deps: Deps, url: str, sha256: str, file_name: str) -> str:
-    """Download into <cache>/installers/<sha256>/<file_name> (reused when already there) and check the SHA-256."""
-    sha = sha256.lower()
-    folder = os.path.join(deps.settings.publish_cache_dir, "installers", sha)
-    path = os.path.join(folder, file_name)
-    if os.path.isfile(path) and _sha256_file(path) == sha:
-        return path
+async def download_installer(deps: Deps, url: str, sha256: str | None, file_name: str) -> str:
+    """Download into <cache>/installers/<sha256>/<file_name> (reused when already there) and check the SHA-256.
+    Without sha256 (a Linux download whose publisher gives none) the file is kept under its computed hash and the
+    caller reports it as unverified."""
+    sha = (sha256 or "").lower() or None
+    root = os.path.join(deps.settings.publish_cache_dir, "installers")
+    if sha:
+        path = os.path.join(root, sha, file_name)
+        if os.path.isfile(path) and _sha256_file(path) == sha:
+            return path
     if not url.lower().startswith("https://"):
-        raise ToolError(f"refusing to download the installer over a non-HTTPS URL: {url}")
-    os.makedirs(folder, exist_ok=True)
+        raise ToolError(f"refusing to download over a non-HTTPS URL: {url}")
+    os.makedirs(root, exist_ok=True)
     limit = deps.settings.publish_max_download_mb * 1024 * 1024
-    tmp = path + ".part"
+    tmp = os.path.join(root, f".{file_name}.{os.getpid()}.part")
     h = hashlib.sha256()
     size = 0
     try:
         async with _web(deps).stream("GET", url, timeout=httpx.Timeout(deps.settings.upload_timeout_sec,
                                                                        connect=30)) as resp:
             if resp.status_code != 200:
-                raise ToolError(f"installer download failed: HTTP {resp.status_code} from {url}")
+                raise ToolError(f"download failed: HTTP {resp.status_code} from {url}")
             with open(tmp, "wb") as f:
                 async for chunk in resp.aiter_bytes(1 << 20):
                     size += len(chunk)
                     if size > limit:
-                        raise ToolError(f"the installer is larger than {deps.settings.publish_max_download_mb} MB "
+                        raise ToolError(f"the download is larger than {deps.settings.publish_max_download_mb} MB "
                                         "(DEVICEON_PUBLISH_MAX_DOWNLOAD_MB).")
                     h.update(chunk)
                     f.write(chunk)
     except httpx.HTTPError as ex:
         _remove(tmp)
-        raise ToolError(f"installer download failed ({url}): {ex}") from ex
+        raise ToolError(f"download failed ({url}): {ex}") from ex
     except ToolError:
         _remove(tmp)
         raise
-    if h.hexdigest() != sha:
+    got = h.hexdigest()
+    if sha and got != sha:
         _remove(tmp)
-        raise ToolError(f"the downloaded installer does not match the SHA-256 in the winget manifest "
-                        f"(expected {sha}, got {h.hexdigest()}); refusing to publish it.")
+        raise ToolError(f"the downloaded file does not match the expected SHA-256 (expected {sha}, got {got}); "
+                        "refusing to publish it.")
+    path = os.path.join(root, got, file_name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     os.replace(tmp, path)
     return path
 
@@ -354,25 +346,6 @@ def _pick_storage(storages: list[dict], storage: str | None) -> dict:
     return hit
 
 
-def _pick_os_tag(tags: list[dict], os_tag: str | None, arch: str) -> dict:
-    if os_tag:
-        want = package.sorted_tag(os_tag.lower())
-        hit = next((t for t in tags if package.sorted_tag(str(t.get("tag") or "").lower()) == want
-                    or str(t.get("title") or "").lower() == os_tag.strip().lower()), None)
-        if hit is None:
-            raise ToolError(f"operating system '{os_tag}' not found. Available: "
-                            + ", ".join(f"{t.get('title')} [{t.get('tag')}]" for t in tags if t.get("tag")) + ".")
-        return hit
-    matches = match_os_tags(tags, arch)
-    if len(matches) == 1:
-        return matches[0]
-    if not matches:
-        raise ToolError(f"no DeviceOn operating system matches Windows {arch}. Pass os_tag; available: "
-                        + ", ".join(f"{t.get('title')} [{t.get('tag')}]" for t in tags if t.get("tag")) + ".")
-    raise ToolError(f"several DeviceOn operating systems match Windows {arch}; pass os_tag, one of: "
-                    + ", ".join(f"{t.get('title')} [{t.get('tag')}]" for t in matches) + ".")
-
-
 def _pick_categories(cats: list[dict], wanted: list[str]) -> list[str]:
     flat = _flat_categories(cats)
     if not wanted:
@@ -417,57 +390,156 @@ async def _app_versions(deps: Deps, group_type: str) -> tuple[dict | None, list[
     return stg, versions
 
 
-async def _build_from_winget(deps: Deps, m: dict, inst: dict, group_type: str, dv: str, tag: dict,
-                             changelog: str | None, reboot: bool) -> dict:
-    """Download + check the installer, write the scripts, build the package zip. Shared by new apps and new
-    versions. -> {built, texts, installer_path, warnings, source (summary), changelog}."""
-    file_name = scripts.safe_file_name(str(inst.get("InstallerUrl") or ""), inst, f"{group_type}-{dv}-setup")
-    if not inst.get("InstallerUrl") or not inst.get("InstallerSha256"):
-        raise ToolError("the winget installer entry has no URL or SHA-256; refusing to publish it.")
-    installer_path = await download_installer(deps, str(inst["InstallerUrl"]), str(inst["InstallerSha256"]), file_name)
-    sig = await authenticode(installer_path)
+def _wanted_targets(target_list: list[str] | None, os_tag: str | None, architecture: str) -> list[str]:
+    if target_list:
+        return list(target_list)
+    if os_tag:
+        return [os_tag]
+    return [f"windows-{(architecture or 'x64').strip().lower()}"]
 
-    texts = scripts.build_scripts(m, inst, file_name)
-    files: dict[str, str | bytes] = {file_name: installer_path}
-    files.update({n: scripts.script_bytes(n, c) for n, c in texts.items()})
-    log_text = (changelog or _text(m.get("ReleaseNotes"))
-                or (f"Release notes: {m['ReleaseNotesUrl']}" if m.get("ReleaseNotesUrl") else f"{m.get('PackageName')} {dv}"))
+
+def _linux_file_name(url: str, fallback: str) -> str:
+    from urllib.parse import unquote, urlparse
+
+    name = re.sub(r"[^A-Za-z0-9._+-]", "_", unquote(urlparse(url).path.rsplit("/", 1)[-1])).strip("._")
+    return (name or fallback)[-120:]
+
+
+async def _build_targets(deps: Deps, *, m: dict | None, group_type: str, dv: str, title: str,
+                         tgts: list[targets.Target], installer_type: str | None, linux_source: dict | None,
+                         changelog: str | None, reboot: bool) -> dict:
+    """Build one package per target (Windows from the winget manifest, Linux from linux_source); several packages
+    become one '-group-' zip. -> {built, packages, texts, sources, warnings, changelog, out_dir, installer_path}."""
+    meta = m or {}
+    log_text = (changelog or _text(meta.get("ReleaseNotes"))
+                or (f"Release notes: {meta['ReleaseNotesUrl']}" if meta.get("ReleaseNotesUrl") else f"{title} {dv}"))
     out_dir = os.path.join(deps.settings.publish_cache_dir, "build", group_type, dv)
     shutil.rmtree(out_dir, ignore_errors=True)
-    built = await asyncio.to_thread(
-        package.build_package, out_dir, group_type, dv, str(tag["tag"]), str(tag.get("title") or tag["tag"]),
-        log_text, files, scripts.INSTALL_FILE, scripts.UNINSTALL_FILE, reboot)
-
+    items_dir = os.path.join(out_dir, "items") if len(tgts) > 1 else out_dir
     warnings = [WARNING]
-    license_text = _text(m.get("License"), 200)
-    if not license_text or _REDISTRIBUTION_RISK.search(license_text):
-        warnings.append(f"license '{license_text or 'unknown'}': make sure you may redistribute this installer "
-                        "inside your organisation.")
-    if sig is None:
-        sig_text = "not checked (only on Windows)"
-    else:
-        sig_text = f"{sig.get('status')}" + (f", {sig.get('signer')}" if sig.get("signer") else "")
-        if str(sig.get("status")) != "Valid":
-            warnings.append(f"the installer's Authenticode signature is {sig.get('status')}.")
-    if str(inst.get("Scope") or "").lower() == "user":
-        warnings.append("this is a per-user installer; the agent runs it as SYSTEM, so it installs for that account.")
+    built_list, texts, sources = [], {}, []
+    first_installer = None
+    sig_cache: dict[str, dict | None] = {}
+
+    for t in tgts:
+        if t.os == "windows":
+            if m is None:
+                raise ToolError(f"{t.label} is a Windows target: pass winget_id for the Windows installer.")
+            inst = pick_installer(m.get("Installers") or [], t.arch or "x64", installer_type)
+            if not inst.get("InstallerUrl") or not inst.get("InstallerSha256"):
+                raise ToolError("the winget installer entry has no URL or SHA-256; refusing to publish it.")
+            file_name = scripts.safe_file_name(str(inst["InstallerUrl"]), inst, f"{group_type}-{dv}-setup")
+            path = await download_installer(deps, str(inst["InstallerUrl"]), str(inst["InstallerSha256"]), file_name)
+            first_installer = first_installer or path
+            if path not in sig_cache:
+                sig_cache[path] = await authenticode(path)
+            sig = sig_cache[path]
+            if sig is None:
+                sig_text = "not checked (only on Windows)"
+            else:
+                sig_text = f"{sig.get('status')}" + (f", {sig.get('signer')}" if sig.get("signer") else "")
+                if str(sig.get("status")) != "Valid":
+                    warnings.append(f"{t.title}: the installer's Authenticode signature is {sig.get('status')}.")
+            if str(inst.get("Scope") or "").lower() == "user":
+                warnings.append(f"{t.title}: per-user installer; the agent runs it as SYSTEM, so it installs for "
+                                "that account.")
+            scr = scripts.build_scripts(m, inst, file_name)
+            files: dict[str, str | bytes] = {file_name: path}
+            files.update({n: scripts.script_bytes(n, c) for n, c in scr.items()})
+            deploy, remove = scripts.INSTALL_FILE, scripts.UNINSTALL_FILE
+            source = {"installer": f"{inst.get('Architecture')} {scripts.installer_type(inst)}"
+                                   + (f", scope {inst.get('Scope')}" if inst.get("Scope") else ""),
+                      "url": inst.get("InstallerUrl"), "sha256": str(inst["InstallerSha256"]).lower(),
+                      "sha256_check": "matches the winget manifest", "signature": sig_text}
+        elif t.os in ("deb", "rpm", "linux", "unknown"):
+            src = linux.validate(linux_source)
+            method = src["method"]
+            if method in ("apt", "deb") and t.os != "deb":
+                raise ToolError(f"{t.label} is not Debian/Ubuntu; method '{method}' needs dpkg. Use method 'tar' "
+                                "or leave this target out.")
+            file_name, path, deb_pkg = None, None, None
+            source = {"method": method}
+            if method == "apt":
+                source["package"] = src["package"] + (f" ={src['apt_version']}" if src.get("apt_version") else "")
+                source["note"] = "installed from the device's apt repositories (needs their network access)"
+            else:
+                url = linux.for_arch(src.get("url"), t.arch)
+                if not url:
+                    raise ToolError(f"linux_source.url has no URL for {t.arch or 'this'} architecture ({t.label}).")
+                sha = linux.for_arch(src.get("sha256"), t.arch)
+                file_name = _linux_file_name(str(url), f"{group_type}-{dv}.{'deb' if method == 'deb' else 'tar.gz'}")
+                path = await download_installer(deps, str(url), sha, file_name)
+                source.update({"url": url, "sha256": _sha256_file(path),
+                               "sha256_check": "matches the given SHA-256" if sha else "NOT VERIFIED (no sha256 given)"})
+                if not sha:
+                    warnings.append(f"{t.title}: {file_name} was downloaded without an expected SHA-256; pass "
+                                    "linux_source.sha256 from the publisher to verify it.")
+                if method == "deb":
+                    ctrl = await asyncio.to_thread(linux.deb_control, path)
+                    deb_pkg = src.get("package") or ctrl.get("Package")
+                    source["deb"] = {k: ctrl.get(k) for k in ("Package", "Version", "Architecture") if ctrl.get(k)}
+                    deb_arch = str(ctrl.get("Architecture") or "")
+                    want = {"x64": "amd64", "arm64": "arm64", "x86": "i386"}.get(t.arch or "")
+                    if deb_arch and deb_arch != "all" and want and deb_arch != want:
+                        raise ToolError(f"{file_name} is for {deb_arch}, but {t.label} is {want}; give the right URL "
+                                        "per architecture (linux_source.url = {\"x64\": ..., \"arm64\": ...}).")
+            scr = linux.build_scripts(src, f"{title} {dv}", group_type, file_name, deb_pkg)
+            files = {file_name: path} if path else {}
+            files.update({n: c.encode("utf-8") for n, c in scr.items()})
+            deploy, remove = linux.INSTALL_FILE, linux.UNINSTALL_FILE
+        else:
+            raise ToolError(f"{t.label}: {t.os} targets are not supported (Windows, Debian/Ubuntu, Linux tar).")
+        built = await asyncio.to_thread(package.build_package, items_dir, group_type, dv, t.tag, t.title, log_text,
+                                        files, deploy, remove, reboot)
+        built_list.append(built)
+        texts[t.label] = scr
+        sources.append({"os": t.label, **source})
+
+    final = built_list[0] if len(built_list) == 1 else \
+        await asyncio.to_thread(package.build_group, out_dir, group_type, dv, built_list)
     if reboot:
         warnings.append("reboot=true: devices restart after the install.")
-    source = {
-        "winget_id": m.get("PackageIdentifier"), "winget_version": m["PackageVersion"],
-        "installer": f"{inst.get('Architecture')} {scripts.installer_type(inst)}"
-                     + (f", scope {inst.get('Scope')}" if inst.get("Scope") else ""),
-        "url": inst.get("InstallerUrl"), "sha256": str(inst["InstallerSha256"]).lower(),
-        "sha256_check": "matches the winget manifest", "signature": sig_text,
-        "license": license_text or None, "publisher": _text(m.get("Publisher"), 200) or None,
-    }
-    return {"built": built, "texts": texts, "installer_path": installer_path, "warnings": warnings,
-            "source": source, "changelog": log_text, "out_dir": out_dir}
+    if m is not None:
+        license_text = _text(m.get("License"), 200)
+        if not license_text or _REDISTRIBUTION_RISK.search(license_text):
+            warnings.append(f"license '{license_text or 'unknown'}': make sure you may redistribute this software "
+                            "inside your organisation.")
+    if len(tgts) > 1:
+        warnings.append(f"{len(tgts)} operating systems in one upload ('-group-' package): "
+                        + ", ".join(t.title for t in tgts) + ".")
+    return {"built": final, "packages": [b["name"] for b in built_list], "texts": texts, "sources": sources,
+            "warnings": warnings, "changelog": log_text, "out_dir": out_dir, "installer_path": first_installer,
+            "targets": tgts}
+
+
+def _source_summary(m: dict | None, b: dict) -> dict:
+    head = {"winget_id": m.get("PackageIdentifier"), "winget_version": m.get("PackageVersion"),
+            "license": _text(m.get("License"), 200) or None,
+            "publisher": _text(m.get("Publisher"), 200) or None} if m else {}
+    if len(b["sources"]) == 1:
+        return {**head, **{k: v for k, v in b["sources"][0].items() if k != "os"}}
+    return {**head, "per_os": b["sources"]}
+
+
+def _package_summary(b: dict, repo: str) -> dict:
+    built = b["built"]
+    out = {"file": built["name"], "size_mb": round(built["size"] / 1048576, 1), "repository": repo,
+           "local_path": built["path"]}
+    if len(b["targets"]) == 1:
+        out["operating_system"] = b["targets"][0].label
+    else:
+        out["operating_systems"] = [t.label for t in b["targets"]]
+        out["packages"] = b["packages"]
+    return out
+
+
+def _scripts_summary(b: dict) -> dict:
+    return next(iter(b["texts"].values())) if len(b["texts"]) == 1 else b["texts"]
 
 
 async def request_publish_app(
     deps: Deps,
-    winget_id: str,
+    winget_id: str | None,
     app_name: str,
     description: str,
     categories: list[str],
@@ -483,15 +555,31 @@ async def request_publish_app(
     share: bool = False,
     reboot: bool = False,
     deviceon_version: str | None = None,
+    target_list: list[str] | None = None,
+    linux_source: dict | None = None,
+    homepage: str | None = None,
 ) -> dict:
     if not (description or "").strip():
         raise ToolError(f"description is required: the App Store text, written in {deps.settings.publish_language}.")
-    arch = (architecture or "x64").strip().lower()
     group_type = package.group_type_from_name(app_name)
+    tags = await _call("the operating systems", deps.client.publish_os_tags())
+    tgts = targets.resolve(tags, _wanted_targets(target_list, os_tag, architecture))
 
-    m = await _winget(deps).manifest(winget_id, version)
-    inst = pick_installer(m.get("Installers") or [], arch, installer_type)
-    dv = package.normalize_version(deviceon_version or m["PackageVersion"])
+    if winget_id:
+        m = await _winget(deps).manifest(winget_id, version)
+        dv = package.normalize_version(deviceon_version or m["PackageVersion"])
+        meta = m
+    else:
+        if any(t.os == "windows" for t in tgts):
+            raise ToolError("Windows targets need winget_id (the Windows installer comes from winget).")
+        if not (deviceon_version or version):
+            raise ToolError("without winget_id pass the app version (version or deviceon_version).")
+        if not company:
+            raise ToolError("without winget_id pass company (the provider shown in the App Store).")
+        m = None
+        dv = package.normalize_version(deviceon_version or version)
+        meta = {"PackageName": app_name, "PackageVersion": dv, "Publisher": company, "PackageUrl": homepage or "",
+                "Tags": keywords or []}
 
     if not await _call("the app id check", deps.client.publish_type_valid(group_type)):
         raise ToolError(f"app id '{group_type}' (from app_name '{app_name}') is used by another DeviceOn account; "
@@ -503,26 +591,26 @@ async def request_publish_app(
                         "to start over, request_delete_app first.")
     storages = await _call("the repositories", deps.client.publish_storages())
     stg = _pick_storage(storages, storage)
-    tags = await _call("the operating systems", deps.client.publish_os_tags())
-    tag = _pick_os_tag(tags, os_tag, arch)
     cats = _pick_categories(await _call("the categories", deps.client.publish_categories()), categories)
     companies = await _call("the companies", deps.client.publish_companies())
     contacts = await _call("the support contacts", deps.client.publish_contacts())
     who = _pick_contact(contacts, contact)
-    com_name = (company or _text(m.get("Publisher"), 100)).strip()
+    com_name = (company or _text(meta.get("Publisher"), 100)).strip()
     if not com_name:
         raise ToolError("the winget manifest names no publisher; pass company (an existing company or a new name).")
     com = _company_by_name(companies, com_name)
 
-    b = await _build_from_winget(deps, m, inst, group_type, dv, tag, changelog, reboot)
-    built, texts, log_text = b["built"], b["texts"], b["changelog"]
-    icon_png, icon_src = await icons.find_icon(_web(deps), m, b["installer_path"], app_name)
+    b = await _build_targets(deps, m=m, group_type=group_type, dv=dv, title=app_name.strip(), tgts=tgts,
+                             installer_type=installer_type, linux_source=linux_source, changelog=changelog,
+                             reboot=reboot)
+    built, log_text = b["built"], b["changelog"]
+    icon_png, icon_src = await icons.find_icon(_web(deps), meta, b["installer_path"], app_name)
     icon_path = os.path.join(b["out_dir"], "icon.png")
     with open(icon_path, "wb") as f:
         f.write(icon_png)
 
     desc_html = to_html(description)
-    kw = [str(k).strip() for k in (keywords if keywords is not None else m.get("Tags") or []) if str(k).strip()][:10]
+    kw = [str(k).strip() for k in (keywords if keywords is not None else meta.get("Tags") or []) if str(k).strip()][:10]
     fields = {
         "groupType": group_type, "stgId": str(stg["id"]), "version": dv, "kind": KIND,
         "categories": ",".join(cats), "share": "true" if share else "false", "title": app_name.strip(),
@@ -534,7 +622,7 @@ async def request_publish_app(
     if com:
         fields["comId"] = str(com["pcid"])
     else:
-        fields.update({"comName": com_name, "website": str(m.get("PublisherUrl") or m.get("PackageUrl") or ""),
+        fields.update({"comName": com_name, "website": str(meta.get("PublisherUrl") or meta.get("PackageUrl") or ""),
                        "comDesc": ""})
 
     warnings = b["warnings"]
@@ -544,10 +632,8 @@ async def request_publish_app(
     summary = {
         "app": {"title": app_name.strip(), "app_id": group_type, "version": dv, "type": "APP (application)",
                 "public": share},
-        "source": b["source"],
-        "package": {"file": built["name"], "size_mb": round(built["size"] / 1048576, 1),
-                    "operating_system": f"{tag.get('title')} [{tag['tag']}]",
-                    "repository": f"{stg.get('storageName')} (id {stg['id']})", "local_path": built["path"]},
+        "source": _source_summary(m, b),
+        "package": _package_summary(b, f"{stg.get('storageName')} (id {stg['id']})"),
         "store_entry": {
             "description_short": fields["description_short"], "categories": cats, "keywords": kw,
             "company": str(com.get("name")) if com else f"NEW: {com_name}",
@@ -555,13 +641,12 @@ async def request_publish_app(
             "icon": f"{icon_src}, {icons.px(icon_png)} px", "icon_path": icon_path,
             "changelog": _text(log_text, 300),
         },
-        "scripts": texts,
+        "scripts": _scripts_summary(b),
     }
     params = {"stg_id": stg["id"], "zip_path": built["path"], "zip_name": built["name"], "md5": built["md5"],
               "group_type": group_type, "version": dv, "title": app_name.strip(), "fields": fields,
               "icon_path": icon_path}
     return await issue_action(deps, ACTION, params, summary, warnings, auto_ok=False)
-
 
 _DONE = {"UPLOAD_END", "RECORDDB"}
 _OK_CODES = {"SUCCESS", "", "NONE", "UNKNOWN"}
@@ -734,25 +819,10 @@ async def execute_update_icon(deps: Deps, params: dict) -> dict:
 VERSION_ACTION = "publish_version"
 
 
-def _pick_version_tag(tags: list[dict], platforms: list[str], os_tag: str | None, arch: str) -> dict:
-    """The OS tag for the new version: os_tag if given, else the app's current platform (by title, like the
-    Portal's Add New Version preselection) that matches the installer architecture."""
-    if os_tag:
-        return _pick_os_tag(tags, os_tag, arch)
-    current = [t for t in tags if t.get("tag") and any(p and p in str(t.get("title") or "") for p in platforms)]
-    fitting = [t for t in current if t in match_os_tags(tags, arch)] or current
-    if len(fitting) == 1:
-        return fitting[0]
-    if not fitting:
-        return _pick_os_tag(tags, None, arch)
-    raise ToolError("the app is published for several operating systems; pass os_tag, one of: "
-                    + ", ".join(f"{t.get('title')} [{t.get('tag')}]" for t in fitting) + ".")
-
-
 async def request_publish_version(
     deps: Deps,
     app: str,
-    winget_id: str,
+    winget_id: str | None,
     version: str | None = None,
     changelog: str | None = None,
     architecture: str = "x64",
@@ -760,10 +830,11 @@ async def request_publish_version(
     os_tag: str | None = None,
     deviceon_version: str | None = None,
     reboot: bool = False,
+    target_list: list[str] | None = None,
+    linux_source: dict | None = None,
 ) -> dict:
     """Like the Portal's 'Add New Version': build the new version under the existing app id, upload it, then
     PATCH package/detail with version + lastupdate (title, description, icon ... stay)."""
-    arch = (architecture or "x64").strip().lower()
     group_type = app.strip()
     stg, versions = await _app_versions(deps, group_type)
     if stg is None:
@@ -771,9 +842,10 @@ async def request_publish_version(
                         "(pass the app id, e.g. 'PuTTY', not the title).")
     newest = versions[0]["version"] if versions else None
 
-    m = await _winget(deps).manifest(winget_id, version)
-    inst = pick_installer(m.get("Installers") or [], arch, installer_type)
-    dv = package.normalize_version(deviceon_version or m["PackageVersion"])
+    m = await _winget(deps).manifest(winget_id, version) if winget_id else None
+    if m is None and not (deviceon_version or version):
+        raise ToolError("without winget_id pass the new version (version or deviceon_version).")
+    dv = package.normalize_version(deviceon_version or (m["PackageVersion"] if m else version))
     if any(v["version"] == dv for v in versions):
         raise ToolError(f"version {dv} of '{group_type}' is already in the App Store. To replace it, delete that "
                         "version first (request_delete_app with version).")
@@ -785,23 +857,25 @@ async def request_publish_version(
         detail = await deps.client.publish_app_detail(group_type)
     except DeviceOnError:
         detail = {}
-    platforms = [str(p) for p in (detail.get("platforms") or versions[0].get("platforms") or [])]
     tags = await _call("the operating systems", deps.client.publish_os_tags())
-    tag = _pick_version_tag(tags, platforms, os_tag, arch)
+    if target_list or os_tag:
+        tgts = targets.resolve(tags, _wanted_targets(target_list, os_tag, architecture))
+    else:
+        platforms = [str(p) for p in (detail.get("platforms") or versions[0].get("platforms") or [])]
+        tgts = targets.from_platforms(tags, platforms) or targets.resolve(tags, [f"windows-{architecture}"])
 
-    b = await _build_from_winget(deps, m, inst, group_type, dv, tag, changelog, reboot)
-    built = b["built"]
     title = str(detail.get("title") or group_type)
+    b = await _build_targets(deps, m=m, group_type=group_type, dv=dv, title=title, tgts=tgts,
+                             installer_type=installer_type, linux_source=linux_source, changelog=changelog,
+                             reboot=reboot)
+    built = b["built"]
     summary = {
         "app": {"title": title, "app_id": group_type, "version": f"{newest} -> {dv}" if newest else dv},
-        "source": b["source"],
-        "package": {"file": built["name"], "size_mb": round(built["size"] / 1048576, 1),
-                    "operating_system": f"{tag.get('title')} [{tag['tag']}]",
-                    "repository": f"{stg.get('stgName') or ''} (id {stg['stgId']})".strip(),
-                    "local_path": built["path"]},
+        "source": _source_summary(m, b),
+        "package": _package_summary(b, f"{stg.get('stgName') or ''} (id {stg['stgId']})".strip()),
         "changelog": _text(b["changelog"], 300),
         "keeps": "title, description, categories, keywords, company, support contact, icon, screenshots",
-        "scripts": b["texts"],
+        "scripts": _scripts_summary(b),
     }
     params = {"stg_id": stg["stgId"], "zip_path": built["path"], "zip_name": built["name"], "md5": built["md5"],
               "group_type": group_type, "version": dv, "title": title}

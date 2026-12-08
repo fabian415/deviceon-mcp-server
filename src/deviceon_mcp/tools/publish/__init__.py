@@ -22,6 +22,18 @@ from ...deps import Deps
 from . import publish, trial
 
 WingetId = Annotated[str, Field(description="winget package id from search_app_source, e.g. 'Notepad++.Notepad++'")]
+OptWingetId = Annotated[str | None, Field(description="winget package id (search_app_source), the source of Windows "
+                                                      "installers and metadata; omit only for a Linux-only app")]
+Targets = Annotated[list[str] | None, Field(description=(
+    "Operating systems to publish for, one package each (several = one '-group-' upload): 'windows-x64', "
+    "'windows-x86', 'windows-arm64', 'linux-x64' / 'linux-arm64' (= every Debian/Ubuntu tag of that architecture), "
+    "or a DeviceOn tag/title from list_publish_options (e.g. 'ubuntu22.04,x64'). Default: windows-<architecture>."))]
+LinuxSource = Annotated[dict | None, Field(description=(
+    "Required for Linux targets. {'method': 'apt', 'package': 'putty', 'apt_version': optional pin} installs from "
+    "the device's apt repositories; {'method': 'deb', 'url': 'https://...deb' or {'x64': url, 'arm64': url}, "
+    "'sha256': same shape (from the publisher; strongly recommended), 'package': dpkg name if the .deb cannot be "
+    "read}; {'method': 'tar', 'url': ..., 'sha256': ..., 'bin': 'dir/program' to link into /usr/local/bin} unpacks "
+    "into /opt/deviceon-apps/<app id>. apt and deb need Debian/Ubuntu targets."))]
 
 
 def _ro(title: str) -> ToolAnnotations:
@@ -65,7 +77,7 @@ def register(mcp: FastMCP, deps: Deps) -> None:
 
     @mcp.tool(annotations=request_annotations(deps, publish.ACTION, "Request app publish"))
     async def request_publish_app(
-        winget_id: WingetId,
+        winget_id: OptWingetId,
         app_name: Annotated[str, Field(description="App name shown in the App Store; the app id is its ASCII letters "
                                                    "and digits (like the Portal)")],
         description: Annotated[str, Field(description="App Store description written by you in the configured "
@@ -89,19 +101,26 @@ def register(mcp: FastMCP, deps: Deps) -> None:
         reboot: Annotated[bool, Field(description="Restart devices after the install")] = False,
         deviceon_version: Annotated[str | None, Field(description="Override the DeviceOn version (3-4 numeric parts) "
                                                                   "when the winget version is not numeric")] = None,
+        targets: Targets = None,
+        linux_source: LinuxSource = None,
+        homepage: Annotated[str | None, Field(description="App website (Linux-only app without winget_id: used for "
+                                                          "the provider link and the icon)")] = None,
     ) -> dict:
         """Prepare publishing a winget app to the DeviceOn App Store (new app). Does NOT upload anything.
 
         Downloads the installer, checks it against the winget SHA-256 (and its Authenticode signature on Windows),
         picks the icon, writes self-contained install.bat / uninstall.bat, builds the package zip like the Portal's Add
         App wizard and returns a confirm_token, a summary (source, hash, signature, license, package, store entry)
-        with the full scripts, and warnings. Show them to the user and call confirm_action only after an explicit
+        with the full scripts, and warnings. Several targets (e.g. windows-x64 + windows-x86 + linux-x64) give one
+        package per operating system in one '-group-' upload; Linux targets take linux_source (apt / official .deb /
+        tar) and get install.sh / uninstall.sh. A Linux-only app needs no winget_id but version and company. Show them to the user and call confirm_action only after an explicit
         yes (never auto-confirmed); confirm_action uploads the package and creates the App Store entry. Large
         installers take a while to download.
         """
         return await publish.request_publish_app(
             deps, winget_id, app_name, description, categories, version, architecture, installer_type, os_tag,
-            storage, keywords, changelog, company, contact, share, reboot, deviceon_version)
+            storage, keywords, changelog, company, contact, share, reboot, deviceon_version, targets, linux_source,
+            homepage)
 
     @mcp.tool(annotations=request_annotations(deps, publish.ICON_ACTION, "Request app icon update"))
     async def request_update_app_icon(
@@ -123,7 +142,7 @@ def register(mcp: FastMCP, deps: Deps) -> None:
     @mcp.tool(annotations=request_annotations(deps, publish.VERSION_ACTION, "Request new app version"))
     async def request_publish_version(
         app: Annotated[str, Field(description="App id of an app already in the App Store, e.g. 'PuTTY'")],
-        winget_id: WingetId,
+        winget_id: OptWingetId,
         version: Annotated[str | None, Field(description="winget version; default: the newest")] = None,
         changelog: Annotated[str | None, Field(description="Changelog of this version in the configured language; "
                                                            "default: winget release notes")] = None,
@@ -135,6 +154,9 @@ def register(mcp: FastMCP, deps: Deps) -> None:
         deviceon_version: Annotated[str | None, Field(description="Override the DeviceOn version (3-4 numeric "
                                                                   "parts)")] = None,
         reboot: Annotated[bool, Field(description="Restart devices after the install")] = False,
+        targets: Annotated[list[str] | None, Field(description="Operating systems (as for request_publish_app); "
+                                                               "default: the ones the app is published for")] = None,
+        linux_source: LinuxSource = None,
     ) -> dict:
         """Prepare publishing a NEW VERSION of an app already in the DeviceOn App Store (the Portal's 'Add New
         Version'). Does NOT upload anything.
@@ -145,7 +167,8 @@ def register(mcp: FastMCP, deps: Deps) -> None:
         App Store version; title, description, icon etc. stay. Devices with the app then see it as an update.
         """
         return await publish.request_publish_version(deps, app, winget_id, version, changelog, architecture,
-                                                     installer_type, os_tag, deviceon_version, reboot)
+                                                     installer_type, os_tag, deviceon_version, reboot, targets,
+                                                     linux_source)
 
     @mcp.tool(annotations=ToolAnnotations(title="List app versions", readOnlyHint=True, openWorldHint=False))
     async def list_app_versions(

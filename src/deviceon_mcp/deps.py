@@ -26,9 +26,20 @@ class Deps:
     actions: dict[str, Any] = field(default_factory=dict)
     # terminal.TerminalClient (or a test double with the same async run()).
     terminal: Any = None
+    # Linux OS logins for the remote terminal (os_login.py), kept in memory only.
+    os_logins: Any = field(default_factory=lambda: _login_store())
+    # The FastMCP app, so deep code can reach the current request (elicitation). None in tests.
+    app: Any = None
+    # Tests: async (device, rejected_user) -> LinuxLogin | None, replacing the elicitation form.
+    os_login_prompt: Any = None
     # httpx.AsyncClient for the public internet (toolset 'ota_publish': winget index, installers, icons).
     # Created on first use; tests inject one with a mock transport.
     web: Any = None
+
+
+def _login_store():
+    from .os_login import OsLoginStore
+    return OsLoginStore()
 
 
 # Optional progress callback: (progress, total, message)

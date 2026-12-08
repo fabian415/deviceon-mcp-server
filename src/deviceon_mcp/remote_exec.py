@@ -188,16 +188,26 @@ def as_list(value: object) -> list:
     return value if isinstance(value, list) else [value]
 
 
-async def _terminal(deps: Deps, agent_id: str, cmdline: str, timeout: float, windows: bool = True) -> TerminalResult:
+async def _terminal(deps: Deps, agent_id: str, cmdline: str, timeout: float, windows: bool = True,
+                    device: str = "", retry: str = "the same tool") -> TerminalResult:
+    """Windows: one cmd.exe line. Linux: logs in as needed (os_login.py); os_login.OsLoginNeeded passes through."""
     try:
+        if not windows:
+            from .os_login import linux_terminal
+            return await linux_terminal(deps, agent_id, cmdline, timeout, device=device, retry=retry)
         return await deps.terminal.run(agent_id, cmdline, timeout, windows)
     except TerminalError as ex:
         raise RemoteExecError(str(ex)) from ex
 
 
+def device_label(dev: dict) -> str:
+    return f"device {dev.get('did')} ({dev.get('name') or dev.get('agentId') or dev.get('agentid')})"
+
+
 async def run_system(deps: Deps, dev: dict, script: str, shell: str, timeout_sec: int) -> RunResult:
     cmd = system_cmdline(script, shell)
-    r = await _terminal(deps, dev["agentId"], cmd, timeout_sec, windows=is_windows(dev))
+    r = await _terminal(deps, dev["agentId"], cmd, timeout_sec, windows=is_windows(dev),
+                        device=device_label(dev), retry="request_run_command")
     text = r.output
     if shell == "powershell":
         decoded = decode_b64_output(text)
