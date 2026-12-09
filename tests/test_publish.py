@@ -323,7 +323,7 @@ def test_scripts_by_installer_type(wg):
     m = {**wg.manifest, "Installers": winget.merged_installers(wg.manifest)}
     nsis, msi, zipped, _msi86 = m["Installers"]
     assert nsis["InstallerSwitches"] == {"Custom": "/NOPLUGINS"}     # root default merged in
-    s = scripts.build_scripts(m, nsis, "editor.exe")
+    s = scripts.build_scripts(m, nsis, "editor.exe", "ContosoEditor")
     assert 'start "" /wait "editor.exe" /S /NOPLUGINS\r\n' in s["install.bat"]
     inst, uninst = s["install.bat"], s["uninstall.bat"]
     # self-contained: each file carries its own PowerShell part, nothing refers to another file
@@ -331,12 +331,14 @@ def test_scripts_by_installer_type(wg):
         assert text.count(scripts.PS_MARKER) == 1 and "app.ps1" not in text
         head, ps = text.split(scripts.PS_MARKER)
         assert "%~f0" in head and "exit /b" in head.rsplit("iex", 1)[1]   # cmd leaves before the PS part
-        assert "$KeyNames = @('ContosoEditor')" in ps and "$NamePrefixes = @('Contoso Editor')" in ps
+        assert "$KeyNames = @('ContosoEditor')" in ps and "$AppNames = @('Contoso Editor')" in ps
+        assert "$AppId = 'ContosoEditor'" in ps and "StartsWith" not in ps    # exact names, never a prefix
         assert "param(" not in ps                       # runs through iex
     assert "exit /b 2" in inst and "Start-Process" not in inst.split(scripts.PS_MARKER)[1]
     assert "$UninstallSilent = '/S'" in uninst and "msiexec.exe" in uninst
     assert 'cd /d' not in uninst                        # does not depend on the package folder
-    s = scripts.build_scripts(m, msi, "editor.msi")
+    assert inst.index('DVO_STEP=before') < inst.index('/wait "editor.exe"') < inst.index('DVO_STEP=after')
+    s = scripts.build_scripts(m, msi, "editor.msi", "ContosoEditor")
     assert 'msiexec.exe /i "editor.msi" /qn /norestart /NOPLUGINS' in s["install.bat"]
     assert "{11111111-2222-3333-4444-555555555555}" in s["uninstall.bat"]
     assert scripts.unsupported_reason(zipped)

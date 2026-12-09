@@ -5,12 +5,20 @@ commit 48cd043cf (2020) the server does NOT download the package again for an un
 UninstallPackage -> RemovePackage, no URL in the command): the agent uninstalls with what it kept on the device,
 and the rest of the package folder is gone by then. So each script is ONE self-contained file:
 
-- install.bat:   runs the installer silently (switches by installer type, or the manifest's own), maps
-                 "success, reboot needed" codes to 0, then checks Programs and Features: exit 2 when the
-                 installer said success but nothing got registered.
-- uninstall.bat: finds the app in the Uninstall registry keys (by ARP key / ProductCode first, then by display
-                 name), runs msiexec /x or its (Quiet)UninstallString, and waits until the entry is gone
-                 (NSIS uninstallers hand over to a temp copy and return at once). Needs no other file.
+- install.bat:   snapshots the Uninstall registry keys, runs the installer silently (switches by installer type,
+                 or the manifest's own), maps "success, reboot needed" codes to 0, then identifies the ONE entry
+                 the app registered and records its registry path in %ProgramData%\\DeviceOn\\apps\\<app>.arp
+                 (outside the package folder, so it is still there at uninstall time). Exit 2 when the installer
+                 said success but no single entry can be identified.
+- uninstall.bat: uninstalls exactly that recorded entry. Without a record (packages built by older versions)
+                 it looks up the ProductCode, then an EXACT display name; several matches -> exit 5, it never
+                 guesses. Runs msiexec /x or its (Quiet)UninstallString, then waits until THAT registry key is
+                 gone (NSIS uninstallers hand over to a temp copy and return at once). Needs no other file.
+
+Identifying the entry, in order: ProductCode (ARP key name) -> keys that are new since the snapshot (by exact
+name, or the only visible new one) -> the recorded entry if it still exists (reinstall) -> exact display name,
+unique. Display names are compared after normalising (case, version numbers, bitness and parentheses dropped),
+never by prefix: "Git" must not match "GitHub Desktop" or "Git LFS".
 
 Both are batch/PowerShell hybrids: the batch part runs PowerShell, which reads the same file and executes what
 follows the '##PS-BEGIN##' marker (cmd has exited before it reaches that line). PowerShell 2 compatible. Files
@@ -104,14 +112,28 @@ def _ps_str(text: str) -> str:
     return "'" + str(text).replace("'", "''") + "'"
 
 
-def _name_prefixes(manifest: dict, inst: dict) -> list[str]:
+def _app_names(manifest: dict, inst: dict) -> list[str]:
+    """Display names the app registers under. Matched EXACTLY after normalising (case, version numbers, bitness
+    and parentheses removed), never as a prefix: "Git" must not match "GitHub Desktop" or "Git LFS"."""
     names = [e.get("DisplayName") for e in inst.get("AppsAndFeaturesEntries") or [] if isinstance(e, dict)]
     pkg = str(manifest.get("PackageName") or "").strip()
     names.append(re.sub(r"\s*\([^)]*\)\s*$", "", pkg))  # "Mozilla Firefox (en-US)" -> "Mozilla Firefox"
     out: list[str] = []
     for n in names:
         n = str(n or "").strip()
-        if len(n) >= 3 and n not in out:
+        if len(n) >= 2 and n not in out:
+            out.append(n)
+    return out
+
+
+def _publishers(manifest: dict, inst: dict) -> list[str]:
+    """Publisher names; only used to break a tie when several entries have the same display name."""
+    pubs = [e.get("Publisher") for e in inst.get("AppsAndFeaturesEntries") or [] if isinstance(e, dict)]
+    pubs.append(manifest.get("Publisher"))
+    out: list[str] = []
+    for n in pubs:
+        n = str(n or "").strip()
+        if n and n not in out:
             out.append(n)
     return out
 
@@ -127,13 +149,19 @@ def _key_names(inst: dict) -> list[str]:
     return out
 
 
+def _safe_app_id(app_id: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "_", str(app_id or "")).strip("._") or "app"
+
+
 def script_bytes(name: str, content: str) -> bytes:
     """UTF-8 without BOM: cmd only reads the ASCII batch part, the PowerShell part reads the file as UTF-8."""
     return content.encode("utf-8")
 
 
-def build_scripts(manifest: dict, inst: dict, file_name: str) -> dict[str, str]:
-    """{file name: content} for install.bat and uninstall.bat (CRLF line ends, each self-contained)."""
+def build_scripts(manifest: dict, inst: dict, file_name: str, app_id: str) -> dict[str, str]:
+    """{file name: content} for install.bat and uninstall.bat (CRLF line ends, each self-contained).
+
+    app_id (the DeviceOn groupType) names the file that records which registry entry the install created."""
     reason = unsupported_reason(inst)
     if reason:
         raise ToolError(reason)
@@ -149,9 +177,12 @@ def build_scripts(manifest: dict, inst: dict, file_name: str) -> dict[str, str]:
     own_ok = {int(c) for c in inst.get("InstallerSuccessCodes") or [] if str(c).lstrip("-").isdigit()}
     ok_codes = sorted(({*_REBOOT_OK} | own_ok) - {0})
 
-    keys = ", ".join(_ps_str(k) for k in _key_names(inst))
-    prefixes = ", ".join(_ps_str(n) for n in _name_prefixes(manifest, inst))
-    finder = _FINDER.format(keys=keys, prefixes=prefixes)
+    finder = _FINDER.format(
+        app_id=_ps_str(_safe_app_id(app_id)),
+        keys=", ".join(_ps_str(k) for k in _key_names(inst)),
+        names=", ".join(_ps_str(n) for n in _app_names(manifest, inst)),
+        publishers=", ".join(_ps_str(n) for n in _publishers(manifest, inst)),
+    )
 
     install = (
         "@echo off\r\n"
@@ -160,6 +191,9 @@ def build_scripts(manifest: dict, inst: dict, file_name: str) -> dict[str, str]:
         "setlocal\r\n"
         'cd /d "%~dp0"\r\n'
         f"{_PS}"
+        "rem snapshot Programs and Features, to see which entry the installer adds (PowerShell part below)\r\n"
+        'set "DVO_STEP=before"\r\n'
+        f"{_RUN_SELF}\r\n"
         f"{cmd}\r\n"
         "set RC=%ERRORLEVEL%\r\n"
         + "".join(f'if "%RC%"=="{c}" set RC=0\r\n' for c in ok_codes) +
@@ -167,10 +201,11 @@ def build_scripts(manifest: dict, inst: dict, file_name: str) -> dict[str, str]:
         "  echo installer failed with exit code %RC%\r\n"
         "  exit /b %RC%\r\n"
         ")\r\n"
-        "rem check Programs and Features (PowerShell part below)\r\n"
+        "rem identify the app in Programs and Features and record its entry for uninstall.bat\r\n"
+        'set "DVO_STEP=after"\r\n'
         f"{_RUN_SELF}\r\n"
         "if errorlevel 1 (\r\n"
-        "  echo installer reported success but the app is not registered in Programs and Features\r\n"
+        "  echo installer reported success but the app could not be identified in Programs and Features\r\n"
         "  exit /b 2\r\n"
         ")\r\n"
         "exit /b 0\r\n"
@@ -192,15 +227,17 @@ def build_scripts(manifest: dict, inst: dict, file_name: str) -> dict[str, str]:
 
 
 # PowerShell parts. They run through Invoke-Expression: no param() block; 'exit N' ends PowerShell with code N.
+# PowerShell 2 compatible. Functions that return lists write the items to the pipeline; callers wrap them in @().
 _FINDER = r"""# DeviceOn: find the app in Programs and Features (generated by deviceon-mcp)
+$AppId = {app_id}
 $KeyNames = @({keys})
-$NamePrefixes = @({prefixes})
+$AppNames = @({names})
+$Publishers = @({publishers})
+$UninstallRoots = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall', 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall')
+$MarkerFile = Join-Path $env:ProgramData ('DeviceOn\apps\' + $AppId + '.arp')
 
 function Get-UninstallEntries {{
-    $roots = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
-               'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall',
-               'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall')
-    foreach ($r in $roots) {{
+    foreach ($r in $UninstallRoots) {{
         if (Test-Path $r) {{
             Get-ChildItem $r -ErrorAction SilentlyContinue | ForEach-Object {{
                 Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
@@ -209,34 +246,112 @@ function Get-UninstallEntries {{
     }}
 }}
 
-function Find-App {{
-    $all = @(Get-UninstallEntries)
+# "7-Zip 23.01 (x64)" -> "7-zip", "Mozilla Firefox (x64 en-US)" -> "mozilla firefox", "Git LFS version 3.4.0"
+# (Inno's default "<name> version <x>") -> "git lfs", "GitHub Desktop" stays.
+function Get-NormName([string]$s) {{
+    if (-not $s) {{ return '' }}
+    $s = $s.ToLowerInvariant()
+    $s = [regex]::Replace($s, '\([^)]*\)|\[[^\]]*\]', ' ')
+    $s = [regex]::Replace($s, '(^|\s)(((version|release)\s+)?v?\d+(\.\d+)+[0-9a-z.+-]*|x64|x86|amd64|arm64|\d+-bit)(?=\s|$)', ' ')
+    $s = [regex]::Replace($s, '\s+', ' ')
+    return $s.Trim([char[]]' -,')
+}}
+
+function Get-Label($e) {{ return ([string]$e.DisplayName + ' ' + [string]$e.DisplayVersion + ' [' + $e.PSChildName + ']') }}
+
+# Entries whose display name equals one of $AppNames (exactly, after normalising). Publisher only breaks ties.
+function Find-ByName($entries) {{
+    $want = @($AppNames | ForEach-Object {{ Get-NormName $_ }} | Where-Object {{ $_ }})
+    $hits = @($entries | Where-Object {{ $_.DisplayName -and ($want -contains (Get-NormName $_.DisplayName)) }})
+    if ($hits.Count -gt 1 -and $Publishers.Count -gt 0) {{
+        $pubs = @($Publishers | ForEach-Object {{ ([string]$_).Trim().ToLowerInvariant() }})
+        $byPub = @($hits | Where-Object {{ $_.Publisher -and ($pubs -contains ([string]$_.Publisher).Trim().ToLowerInvariant()) }})
+        if ($byPub.Count -gt 0) {{ $hits = $byPub }}
+    }}
+    $hits
+}}
+
+function Find-ByKey($entries) {{
     foreach ($k in $KeyNames) {{
-        $hit = $all | Where-Object {{ $_.PSChildName -eq $k }} | Select-Object -First 1
-        if ($hit) {{ return $hit }}
+        $hit = @($entries | Where-Object {{ $_.PSChildName -eq $k }})
+        if ($hit.Count -gt 0) {{ return $hit[0] }}
     }}
-    foreach ($n in $NamePrefixes) {{
-        $hit = $all | Where-Object {{ $_.DisplayName -and $_.DisplayName.StartsWith($n, [StringComparison]::OrdinalIgnoreCase) }} |
-            Select-Object -First 1
-        if ($hit) {{ return $hit }}
-    }}
+    return $null
+}}
+
+# The entry install.bat recorded, if it still exists.
+function Get-RecordedEntry {{
+    if (-not (Test-Path -LiteralPath $MarkerFile)) {{ return $null }}
+    $p = ([IO.File]::ReadAllText($MarkerFile)).Trim()
+    if ($p -and (Test-Path -LiteralPath $p)) {{ return (Get-ItemProperty -LiteralPath $p -ErrorAction SilentlyContinue) }}
     return $null
 }}
 """
 
 _CHECK = r"""
-$app = Find-App
-if ($app) { Write-Output ('installed: ' + $app.DisplayName + ' ' + $app.DisplayVersion); exit 0 }
-Write-Output 'not installed'
-exit 1
+$BeforeFile = Join-Path $env:TEMP ('deviceon_' + $AppId + '_arp_before.txt')
+if ($env:DVO_STEP -eq 'before') {
+    $paths = @(Get-UninstallEntries | ForEach-Object { [string]$_.PSPath })
+    [IO.File]::WriteAllText($BeforeFile, ($paths -join "`r`n"))
+    exit 0
+}
+
+$all = @(Get-UninstallEntries | Where-Object { $_.DisplayName })
+$how = 'product code'
+$app = Find-ByKey $all
+if (-not $app -and (Test-Path -LiteralPath $BeforeFile)) {
+    $before = @([IO.File]::ReadAllLines($BeforeFile))
+    $new = @($all | Where-Object { $before -notcontains [string]$_.PSPath })
+    $named = @(Find-ByName $new)
+    $visible = @($new | Where-Object { $_.SystemComponent -ne 1 -and -not $_.ParentKeyName })
+    $how = 'new entry'
+    if ($named.Count -eq 1) { $app = $named[0] }
+    elseif ($named.Count -eq 0 -and $visible.Count -eq 1) { $app = $visible[0] }
+}
+if (-not $app) { $app = Get-RecordedEntry; $how = 'recorded entry' }
+if (-not $app) {
+    $named = @(Find-ByName $all)
+    $how = 'display name'
+    if ($named.Count -eq 1) { $app = $named[0] }
+    elseif ($named.Count -gt 1) {
+        Write-Output ('several entries match, cannot tell which one is this app: ' + (($named | ForEach-Object { Get-Label $_ }) -join '; '))
+    }
+}
+Remove-Item -LiteralPath $BeforeFile -Force -ErrorAction SilentlyContinue
+if (-not $app) { Write-Output 'not identified in Programs and Features'; exit 1 }
+
+$dir = Split-Path -Parent $MarkerFile
+if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+[IO.File]::WriteAllText($MarkerFile, [string]$app.PSPath)
+Write-Output ('installed: ' + (Get-Label $app) + ', found by ' + $how)
+exit 0
 """
 
 _UNINSTALL = r"""
 $UninstallSilent = {silent}
 $TimeoutSec = 600
 
-$app = Find-App
-if (-not $app) {{ Write-Output 'not installed, nothing to remove'; exit 0 }}
+$app = Get-RecordedEntry
+if (-not $app) {{
+    # no record (built by an older deviceon-mcp, or the entry is already gone): ProductCode, then exact name
+    $all = @(Get-UninstallEntries)
+    $app = Find-ByKey $all
+    if (-not $app) {{
+        $named = @(Find-ByName $all)
+        if ($named.Count -gt 1) {{
+            Write-Output ('refusing to guess, several entries match: ' + (($named | ForEach-Object {{ Get-Label $_ }}) -join '; '))
+            exit 5
+        }}
+        if ($named.Count -eq 1) {{ $app = $named[0] }}
+    }}
+}}
+if (-not $app) {{
+    Remove-Item -LiteralPath $MarkerFile -Force -ErrorAction SilentlyContinue
+    Write-Output 'not installed, nothing to remove'
+    exit 0
+}}
+$target = [string]$app.PSPath
+Write-Output ('removing ' + (Get-Label $app))
 
 if ($app.PSChildName -match '^\{{[0-9A-Fa-f-]{{36}}\}}$' -and $app.WindowsInstaller -eq 1) {{
     $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/x', $app.PSChildName, '/qn', '/norestart') -Wait -PassThru
@@ -257,9 +372,14 @@ $rc = $p.ExitCode
 if ($rc -eq 3010 -or $rc -eq 1641 -or $rc -eq 1605) {{ $rc = 0 }}
 if ($rc -ne 0) {{ Write-Output ('uninstaller exit code ' + $rc); exit $rc }}
 
+# wait for THIS entry to go away; looking the app up again could find a different program
 $deadline = (Get-Date).AddSeconds($TimeoutSec)
 while ((Get-Date) -lt $deadline) {{
-    if (-not (Find-App)) {{ Write-Output 'uninstalled'; exit 0 }}
+    if (-not (Test-Path -LiteralPath $target)) {{
+        Remove-Item -LiteralPath $MarkerFile -Force -ErrorAction SilentlyContinue
+        Write-Output 'uninstalled'
+        exit 0
+    }}
     Start-Sleep -Seconds 3
 }}
 Write-Output 'uninstaller finished but the app is still registered'

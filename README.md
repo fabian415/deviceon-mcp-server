@@ -210,8 +210,9 @@ AI Agent (OpenClaw)  ──MCP──▶  DeviceOn MCP Server  ──REST /rmm/v1
 - **產生的腳本**（摘要裡附完整內容，給使用者確認）：
   - **每個腳本都是單一檔案，不依賴套件裡的其他檔案**。原因：解除安裝時伺服器**不會重新下載套件**（commit `48cd043cf`，2020：`UpgradeCtrlCore.UninstallPackage` 直接走 `RemovePackage`，送給 agent 的指令沒有下載網址），agent 只能用裝置上留著的東西，到那時套件資料夾已經清空了。第一版的 `uninstall.bat` 會去呼叫同資料夾的 `app.ps1`，實機上 PuTTY 解除安裝因此失敗（code 1）。
   - 做法是 bat 和 PowerShell 寫在同一個檔案：bat 開頭幾行用 PowerShell 讀取這個 bat 檔（`%~f0`）裡 `##PS-BEGIN##` 標記之後的程式碼來執行（cmd 在讀到標記前就 `exit /b` 離開了）；PowerShell 的 `exit N` 會變成 bat 的 exit code。
-  - `install.bat`：依類型靜默安裝（msi 用 `msiexec /i … /qn /norestart`，nullsoft `/S`，inno `/VERYSILENT …`，burn `/quiet`；manifest 有自己的 `Silent`／`Custom` 參數就用它的），3010／1641（需重開機）與 manifest 的 `InstallerSuccessCodes` 視為成功；裝完再確認「程式和功能」裡真的有，沒有就 exit 2。
-  - `uninstall.bat`：先用 ProductCode／ARP 機碼找，再用顯示名稱找；MSI 用 `msiexec /x`，其他用 `QuietUninstallString` 或 `UninstallString` 加上靜默參數；然後等到登錄項目消失（NSIS 的解除安裝程式會複製自己到暫存目錄後立刻返回）。沒安裝也回 0。
+  - `install.bat`：依類型靜默安裝（msi 用 `msiexec /i … /qn /norestart`，nullsoft `/S`，inno `/VERYSILENT …`，burn `/quiet`；manifest 有自己的 `Silent`／`Custom` 參數就用它的），3010／1641（需重開機）與 manifest 的 `InstallerSuccessCodes` 視為成功。安裝前先記錄「程式和功能」的登錄機碼清單，裝完找出**這個 app 的那一筆**，把機碼路徑寫進 `%ProgramData%\DeviceOn\apps\<groupType>.arp`（在套件資料夾外，解除安裝時還在）；找不到或無法確定是哪一筆就 exit 2。找的順序：ProductCode（ARP 機碼名稱）→ 安裝後新增的機碼（顯示名稱相同的，或唯一一筆可見的）→ 之前記錄的機碼仍存在（重裝）→ 顯示名稱完全相同且只有一筆。
+  - `uninstall.bat`：只移除記錄檔裡的那一筆。沒有記錄檔（舊版 deviceon-mcp 做的套件）才用 ProductCode、再用顯示名稱找，**符合的超過一筆就 exit 5，不猜**。MSI 用 `msiexec /x`，其他用 `QuietUninstallString` 或 `UninstallString` 加上靜默參數；然後等到**那一個**登錄機碼消失（NSIS 的解除安裝程式會複製自己到暫存目錄後立刻返回），不重新搜尋。沒安裝也回 0。
+  - **顯示名稱一律完全比對，不用前綴**：比對前去掉大小寫、括號內容、版本號（含 Inno 預設的「version x.y」）、x64／64-bit 等字樣，所以「Git」不會比對到「GitHub Desktop」或「Git LFS version 3.4.0」。同名多筆時才用發行者（Publisher）挑。行為測試在 `tests/test_publish_scripts_ps.py`（Windows 上用 HKCU 的暫存機碼實際執行 PowerShell）。之前用前綴比對做的套件（例如 Git）要重新上架才會換成新腳本。
   - 32 位元 agent 也會用 64 位元 PowerShell（`Sysnative`），才看得到正確的登錄檔視圖。檔案存成 UTF-8（不加 BOM，BOM 會讓 `@echo off` 失效），PowerShell 部分用 UTF-8 讀取，非英文的顯示名稱也沒問題。
   - 結果檢查腳本（`ResultCheckScript`）沒有使用：agent 怎麼判讀它還沒確認過，所以把檢查放進 `install.bat` 的 exit code。
 - **套件格式**（伺服器 `PackageParser.doXmlParse` 會檢查）：

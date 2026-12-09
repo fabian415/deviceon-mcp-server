@@ -443,7 +443,7 @@ async def _build_targets(deps: Deps, *, m: dict | None, group_type: str, dv: str
             if str(inst.get("Scope") or "").lower() == "user":
                 warnings.append(f"{t.title}: per-user installer; the agent runs it as SYSTEM, so it installs for "
                                 "that account.")
-            scr = scripts.build_scripts(m, inst, file_name)
+            scr = scripts.build_scripts(m, inst, file_name, group_type)
             files: dict[str, str | bytes] = {file_name: path}
             files.update({n: scripts.script_bytes(n, c) for n, c in scr.items()})
             deploy, remove = scripts.INSTALL_FILE, scripts.UNINSTALL_FILE
